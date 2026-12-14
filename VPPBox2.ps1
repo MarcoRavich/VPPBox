@@ -35,6 +35,8 @@ $Script:BrushConv = New-Object System.Windows.Media.BrushConverter
 $Script:Pv = @{ Busy = $false }
 $Script:PvCache = @{ SrcKey = ''; Source = $null; PrcKey = ''; Processed = $null }
 $Script:PreviewFrameRate = 0.0
+$Script:NullComparison = $false
+$Script:PreviewDisplay = $null
 function Brush([string]$Color) {
     if (-not $Script:BrushCache.ContainsKey($Color)) {
         if ($Script:BrushCache.Count -ge 256) { $Script:BrushCache.Clear() }
@@ -485,6 +487,94 @@ namespace VppBox07 {
         public static FrameJob Start(string path, int index, int width, int height, int depth, string chroma, string hash) {
             var job = new FrameJob();
             job.Completion = Task.Run(() => FrameReader.Read(path, index, width, height, depth, chroma, hash, job.cancellation.Token));
+            return job;
+        }
+        public void Cancel() { cancellation.Cancel(); }
+    }
+    public sealed class DifferenceFrame {
+        public int Width, Height, DifferentPixels;
+        public byte[] Bgra;
+    }
+    public static class PixelDifference {
+        const double Threshold = 0.1;
+        const double MaximumDelta = 35215.0 * Threshold * Threshold;
+        public static DifferenceFrame Compare(byte[] before, int beforeWidth, int beforeHeight,
+            byte[] after, int afterWidth, int afterHeight, CancellationToken token) {
+            if (before == null || after == null || beforeWidth <= 0 || beforeHeight <= 0 || afterWidth <= 0 || afterHeight <= 0)
+                throw new ArgumentException("Null comparison received invalid frame data or dimensions.");
+            long beforeBytes = (long)beforeWidth * beforeHeight * 4;
+            long afterBytes = (long)afterWidth * afterHeight * 4;
+            if (beforeBytes != before.Length || afterBytes != after.Length || afterBytes > Int32.MaxValue)
+                throw new ArgumentException("Null comparison frame buffers do not match their dimensions.");
+            var result = new DifferenceFrame { Width = afterWidth, Height = afterHeight, Bgra = new byte[(int)afterBytes] };
+            byte[] alignedBefore = before;
+            if (beforeWidth != afterWidth || beforeHeight != afterHeight)
+                alignedBefore = ScaleBgra(before, beforeWidth, beforeHeight, afterWidth, afterHeight, token);
+            int different = 0;
+            for (int y = 0; y < afterHeight; ++y) {
+                token.ThrowIfCancellationRequested();
+                int row = y * afterWidth;
+                for (int x = 0; x < afterWidth; ++x) {
+                    int pos = (row + x) * 4;
+                    double r = alignedBefore[pos + 2] - after[pos + 2];
+                    double g = alignedBefore[pos + 1] - after[pos + 1];
+                    double b = alignedBefore[pos] - after[pos];
+                    double luma = 0.29889531 * r + 0.58662247 * g + 0.11448223 * b;
+                    double i = 0.59597799 * r - 0.27417610 * g - 0.32180189 * b;
+                    double q = 0.21147017 * r - 0.52261711 * g + 0.31114694 * b;
+                    double delta = 0.5053 * luma * luma + 0.299 * i * i + 0.1957 * q * q;
+                    if (delta > MaximumDelta) {
+                        if (luma >= 0) {
+                            result.Bgra[pos] = 32; result.Bgra[pos + 1] = 32; result.Bgra[pos + 2] = 255;
+                        } else {
+                            result.Bgra[pos] = 255; result.Bgra[pos + 1] = 96; result.Bgra[pos + 2] = 0;
+                        }
+                        ++different;
+                    } else {
+                        double gray = 0.29889531 * alignedBefore[pos + 2] + 0.58662247 * alignedBefore[pos + 1] + 0.11448223 * alignedBefore[pos];
+                        byte background = (byte)Math.Max(0, Math.Min(255, Math.Round(255 + (gray - 255) * 0.1)));
+                        result.Bgra[pos] = background; result.Bgra[pos + 1] = background; result.Bgra[pos + 2] = background;
+                    }
+                    result.Bgra[pos + 3] = 255;
+                }
+            }
+            result.DifferentPixels = different;
+            return result;
+        }
+        static byte[] ScaleBgra(byte[] source, int sourceWidth, int sourceHeight, int width, int height, CancellationToken token) {
+            var output = new byte[checked(width * height * 4)];
+            double scaleX = (double)sourceWidth / width, scaleY = (double)sourceHeight / height;
+            for (int y = 0; y < height; ++y) {
+                token.ThrowIfCancellationRequested();
+                double sourceY = Math.Max(0, Math.Min(sourceHeight - 1, (y + 0.5) * scaleY - 0.5));
+                int y0 = (int)sourceY, y1 = Math.Min(y0 + 1, sourceHeight - 1);
+                double fy = sourceY - y0;
+                for (int x = 0; x < width; ++x) {
+                    double sourceX = Math.Max(0, Math.Min(sourceWidth - 1, (x + 0.5) * scaleX - 0.5));
+                    int x0 = (int)sourceX, x1 = Math.Min(x0 + 1, sourceWidth - 1);
+                    double fx = sourceX - x0;
+                    int p00 = (y0 * sourceWidth + x0) * 4, p10 = (y0 * sourceWidth + x1) * 4;
+                    int p01 = (y1 * sourceWidth + x0) * 4, p11 = (y1 * sourceWidth + x1) * 4;
+                    int dest = (y * width + x) * 4;
+                    for (int channel = 0; channel < 4; ++channel) {
+                        double top = source[p00 + channel] + (source[p10 + channel] - source[p00 + channel]) * fx;
+                        double bottom = source[p01 + channel] + (source[p11 + channel] - source[p01 + channel]) * fx;
+                        output[dest + channel] = (byte)Math.Max(0, Math.Min(255, Math.Round(top + (bottom - top) * fy)));
+                    }
+                }
+            }
+            return output;
+        }
+    }
+    public sealed class DifferenceJob {
+        readonly CancellationTokenSource cancellation = new CancellationTokenSource();
+        public Task<DifferenceFrame> Completion { get; private set; }
+        DifferenceJob() { }
+        public static DifferenceJob Start(byte[] before, int beforeWidth, int beforeHeight,
+            byte[] after, int afterWidth, int afterHeight) {
+            var job = new DifferenceJob();
+            job.Completion = Task.Run(() => PixelDifference.Compare(before, beforeWidth, beforeHeight,
+                after, afterWidth, afterHeight, job.cancellation.Token));
             return job;
         }
         public void Cancel() { cancellation.Cancel(); }
@@ -1140,22 +1230,26 @@ function Resolve-PreviewCli {
     $manual = $txt_preview_cli.Text.Trim().Trim('"')
     if ($manual) {
         if ([IO.File]::Exists($manual)) { return [IO.Path]::GetFullPath($manual) }
-        throw 'The configured HWEncVppPreview.Cli.exe does not exist. Open Settings > ENCODER.'
+        throw 'The configured HWEncVppPreviewCLI.exe does not exist. Open Settings > ENCODER.'
     }
     $folders = New-Object 'System.Collections.Generic.List[string]'
-    $folders.Add($Script:Root)
     $encoder = Get-SelectedEncoder
-    if ($encoder) { $folders.Add([IO.Path]::GetDirectoryName($encoder)) }
+    if ($encoder) { $folders.Add([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($encoder))) }
+    $folders.Add($Script:Root)
+    $folders.Add((Get-Location).Path)
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $exeName = 'HWEncVppPreviewCLI.exe'
     foreach ($folder in $folders) {
+        if ([string]::IsNullOrWhiteSpace($folder) -or -not $seen.Add($folder)) { continue }
         foreach ($sub in @('', 'HWEncVppPreview', 'preview-cli')) {
             $base = if ($sub) { Join-Path $folder $sub } else { $folder }
-            $path = Join-Path $base 'HWEncVppPreview.Cli.exe'
+            $path = Join-Path $base $exeName
             if ([IO.File]::Exists($path)) { return [IO.Path]::GetFullPath($path) }
         }
     }
-    $command = Get-Command 'HWEncVppPreview.Cli.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $command = Get-Command $exeName -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($command) { return [string]$command.Source }
-    throw 'Preview requires HWEncVppPreview.Cli.exe (not HWEncVppPreview.exe). Select it in Settings > ENCODER, or place its published files in preview-cli beside this script. Encoding does not require the CLI.'
+    throw 'Preview requires HWEncVppPreviewCLI.exe. Select it in Settings > ENCODER, or place it beside the selected encoder or this script. Encoding does not require the CLI.'
 }
 function ConvertTo-PreviewSeconds([string]$Text) {
     $t = $Text.Trim(); $value = 0.0
@@ -1203,7 +1297,10 @@ function Get-FileIdentity([string]$Path) {
 }
 function Clear-PreviewDisplay([string]$Message) {
     $img_original.Source = $null; $img_processed.Source = $null
+    $img_difference.Source = $null; $img_difference.Visibility = 'Collapsed'
+    $original_layer.Visibility = 'Visible'
     $divider.Visibility = 'Collapsed'; $labels.Visibility = 'Collapsed'
+    $Script:PreviewDisplay = $null
     $txt_preview_placeholder.Text = $Message; $txt_preview_placeholder.Visibility = 'Visible'
 }
 function Schedule-Preview {
@@ -1227,6 +1324,7 @@ function Cancel-Preview {
     if ($Script:PvTimer) { $Script:PvTimer.Stop() }
     if ($pv.Job) { $pv.Job.Cancel() }
     if ($pv.FrameJob) { $pv.FrameJob.Cancel() }
+    if ($pv.DifferenceJob) { $pv.DifferenceJob.Cancel() }
     Remove-PvFiles $pv
     $Script:Pv = @{ Busy = $false }
     $btn_preview.IsEnabled = $true
@@ -1261,11 +1359,39 @@ function Complete-Preview {
     $pv = $Script:Pv
     if ($pv.Gen -ne $Script:PreviewGeneration) { Cancel-Preview; return }
     $source = $pv.Source; $processed = if ($pv.Processed) { $pv.Processed } else { $source }
-    $img_original.Source = $source.Bitmap; $img_processed.Source = $processed.Bitmap
+    $Script:PreviewDisplay = @{ Source = $source; Processed = $processed; Time = $pv.Time; Decoder = $pv.Decoder }
+    Update-PreviewComparison
+}
+function Update-PreviewComparison {
+    $display = $Script:PreviewDisplay
+    if (-not $display) { return }
+    $source = $display.Source; $processed = $display.Processed
+    $pv = $Script:Pv
+    if ($pv.DifferenceJob) { $pv.DifferenceJob.Cancel() }
+    $Script:PvTimer.Stop()
+    $Script:Pv = @{ Busy = $false }
+    $img_original.Source = $source.Bitmap
+    $img_processed.Source = $processed.Bitmap
+    $img_difference.Source = $null
+    $img_difference.Visibility = 'Collapsed'
     $txt_preview_placeholder.Visibility = 'Collapsed'
-    $lbl_preview_status.Text = '{0}s | {1} | {2}' -f $pv.Time, $pv.Decoder.TrimStart('-'), $processed.Description
+    $btn_preview_mode.Content = if ($Script:NullComparison) { 'Null' } else { 'Normal' }
+    if ($Script:NullComparison) {
+        $original_layer.Visibility = 'Collapsed'
+        $divider.Visibility = 'Collapsed'; $labels.Visibility = 'Collapsed'
+        $lbl_preview_status.Text = 'Computing pixel difference...'
+        $lbl_preview_status.ToolTip = 'Pixelmatch-style perceptual comparison; small color variations below threshold are suppressed.'
+        $Script:Pv = @{ Busy = $true; Gen = $Script:PreviewGeneration; Stage = 'difference'; Source = $source; Processed = $processed;
+            DifferenceJob = [VppBox07.DifferenceJob]::Start($source.Bgra, [int]$source.Width, [int]$source.Height,
+                $processed.Bgra, [int]$processed.Width, [int]$processed.Height) }
+        $btn_preview.IsEnabled = $true
+        $Script:PvTimer.Start()
+        return
+    }
+    $original_layer.Visibility = 'Visible'
+    $lbl_preview_status.Text = '{0}s | {1} | {2}' -f $display.Time, $display.Decoder.TrimStart('-'), $processed.Description
     $lbl_preview_status.ToolTip = ('Source: index {0}, Xts={1}; processed: index {2}, Xts={3}. Requested time: {4}s.' -f
-        $source.Meta.selectedIndex, $source.Meta.selectedXts, $processed.Meta.selectedIndex, $processed.Meta.selectedXts, $pv.Time)
+        $source.Meta.selectedIndex, $source.Meta.selectedXts, $processed.Meta.selectedIndex, $processed.Meta.selectedXts, $display.Time)
     Update-Comparison
     Stop-Preview ''
 }
@@ -1274,6 +1400,21 @@ function Poll-Preview {
     if (-not $pv.Busy) { return }
     if ($pv.Gen -ne $Script:PreviewGeneration) { Cancel-Preview; return }
     try {
+        if ($pv.DifferenceJob) {
+            if (-not $pv.DifferenceJob.Completion.IsCompleted) { return }
+            $difference = $pv.DifferenceJob.Completion.GetAwaiter().GetResult()
+            $sar = [double]$pv.Processed.SarNum / $pv.Processed.SarDen
+            $bitmap = [Windows.Media.Imaging.BitmapSource]::Create($difference.Width, $difference.Height, (96.0 / $sar), 96,
+                [Windows.Media.PixelFormats]::Bgra32, $null, $difference.Bgra, $difference.Width * 4)
+            $bitmap.Freeze()
+            $img_difference.Source = $bitmap
+            $img_difference.Visibility = 'Visible'
+            $lbl_preview_status.Text = 'Null diff: {0:N0} pixels ({1:P2})' -f $difference.DifferentPixels, ($difference.DifferentPixels / ([double]$difference.Width * $difference.Height))
+            $lbl_preview_status.ToolTip = ('Red/blue pixels differ from the source above the perceptual threshold. {0:N0} of {1:N0} pixels differ.' -f
+                $difference.DifferentPixels, ([long]$difference.Width * $difference.Height))
+            Stop-Preview ''
+            return
+        }
         if ($pv.FrameJob) {
             if (-not $pv.FrameJob.Completion.IsCompleted) { return }
             $frame = $pv.FrameJob.Completion.GetAwaiter().GetResult()
@@ -1281,7 +1422,8 @@ function Poll-Preview {
             $bitmap = [Windows.Media.Imaging.BitmapSource]::Create($frame.Width, $frame.Height, (96.0 / $sar), 96,
                 [Windows.Media.PixelFormats]::Bgra32, $null, $frame.Bgra, $frame.Width * 4)
             $bitmap.Freeze()
-            $entry = @{ Bitmap = $bitmap; Meta = $pv.Meta; Description = $frame.ColorDescription }
+            $entry = @{ Bitmap = $bitmap; Bgra = $frame.Bgra; Width = $frame.Width; Height = $frame.Height;
+                SarNum = $frame.SarNum; SarDen = $frame.SarDen; Meta = $pv.Meta; Description = $frame.ColorDescription }
             if ($frame.Warning) { Add-Log ('Preview ' + $pv.Stage + ': ' + $frame.Warning) }
             if (-not $pv.Meta.trustedAbsolute) { Add-Log ('Preview ' + $pv.Stage + ': CLI used a relative/legacy timestamp clock (absolute timestamp alignment is not guaranteed).') }
             Remove-PvFiles $pv; $pv.FrameJob = $null; $pv.Job = $null
@@ -1371,6 +1513,7 @@ function Get-PreviewBounds {
 }
 function Update-Comparison {
     if (-not $preview_grid -or $preview_grid.ActualWidth -le 0 -or $preview_grid.ActualHeight -le 0) { return }
+    if ($Script:NullComparison) { $divider.Visibility = 'Collapsed'; $labels.Visibility = 'Collapsed'; return }
     if (-not $img_original.Source -or -not $img_processed.Source) { $divider.Visibility = 'Collapsed'; $labels.Visibility = 'Collapsed'; return }
     $b = Get-PreviewBounds
     $x = $b.Ox + $b.W * $Script:SplitPosition
@@ -1380,6 +1523,7 @@ function Update-Comparison {
     $divider.Visibility = 'Visible'; $labels.Visibility = 'Visible'
 }
 function Set-SplitFromMouse($Point) {
+    if ($Script:NullComparison) { return }
     $b = Get-PreviewBounds
     if ($b.W -le 0) { return }
     $Script:SplitPosition = [Math]::Max(0.0, [Math]::Min(1.0, ($Point.X - $b.Ox) / $b.W))
@@ -1898,17 +2042,18 @@ function Stop-Queue {
   <Grid Grid.Row="1">
     <Grid.ColumnDefinitions><ColumnDefinition Width="1.75*" MinWidth="420"/><ColumnDefinition Width="6"/><ColumnDefinition Width="1*" MinWidth="340"/></Grid.ColumnDefinitions>
     <Grid x:Name="left_workspace">
-      <Grid.RowDefinitions><RowDefinition x:Name="row_preview" Height="3*"/><RowDefinition Height="8"/><RowDefinition x:Name="row_command" Height="1*"/></Grid.RowDefinitions>
+      <Grid.RowDefinitions><RowDefinition x:Name="row_preview" Height="3*" MinHeight="130"/><RowDefinition Height="8"/><RowDefinition x:Name="row_command" Height="1*" MinHeight="90"/></Grid.RowDefinitions>
       <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12">
         <Grid>
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
           <Grid Margin="0,0,0,8">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <TextBlock Text="BEFORE / AFTER PREVIEW" FontSize="12" FontWeight="Bold" Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center"/>
             <Button x:Name="btn_preview_prev" Grid.Column="1" Content="◀" IsEnabled="False" ToolTip="Previous source frame"/>
             <TextBox x:Name="txt_preview_time" Grid.Column="2" Text="00:00:01.000" Width="110" VerticalAlignment="Center" ToolTip="HH:MM:SS.mmm, MM:SS.mmm or seconds"/>
             <Button x:Name="btn_preview_next" Grid.Column="3" Content="▶" IsEnabled="False" ToolTip="Next source frame"/>
             <Button x:Name="btn_preview" Grid.Column="4" Content="Refresh"/>
+            <Button x:Name="btn_preview_mode" Grid.Column="5" Content="Normal" ToolTip="Switch between normal wipe and pixel-difference (null) comparison"/>
           </Grid>
           <Border Grid.Row="1" Background="{DynamicResource PreviewBackgroundBrush}" CornerRadius="6" ClipToBounds="True">
             <Grid x:Name="preview_grid" Background="Transparent" Cursor="SizeWE" ClipToBounds="True" ToolTip="Drag inside the image to move the comparison divider.">
@@ -1917,18 +2062,21 @@ function Stop-Queue {
                 <Grid.Clip><RectangleGeometry x:Name="clip_original"/></Grid.Clip>
                 <Image x:Name="img_original" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
               </Grid>
+              <Image x:Name="img_difference" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" Visibility="Collapsed" IsHitTestVisible="False"/>
               <Border x:Name="divider" Width="3" Background="{DynamicResource PreviewDividerBrush}" HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="False" Opacity="0.85" Visibility="Collapsed"/>
               <Grid x:Name="labels" IsHitTestVisible="False" Visibility="Collapsed">
                 <TextBlock Text="Source" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="10" Padding="7,3" Background="{DynamicResource OverlayBackgroundBrush}" Foreground="{DynamicResource OverlayTextBrush}"/>
                 <TextBlock Text="VPP processed" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="10" Padding="7,3" Background="{DynamicResource OverlayAccentBrush}" Foreground="{DynamicResource OverlayTextBrush}"/>
               </Grid>
-              <TextBlock x:Name="txt_preview_placeholder" Text="Choose a video and a time. Preview uses HWEncVppPreview.Cli; configure its path in Settings. Drag inside the image to compare before and after."
+              <TextBlock x:Name="txt_preview_placeholder" Text="Choose a video and a time. Preview uses HWEncVppPreviewCLI.exe; configure its path in Settings. Drag inside the image to compare before and after."
                  TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{DynamicResource PreviewTextBrush}" IsHitTestVisible="False" MaxWidth="380" Margin="14"/>
             </Grid>
           </Border>
           <TextBlock x:Name="lbl_preview_status" Grid.Row="2" Text="Choose a source and time" FontSize="11" Foreground="{DynamicResource MutedTextBrush}" Margin="0,7,0,0" TextTrimming="CharacterEllipsis"/>
         </Grid>
       </Border>
+      <GridSplitter Grid.Row="1" Height="8" HorizontalAlignment="Stretch" VerticalAlignment="Center" ResizeDirection="Rows" ResizeBehavior="PreviousAndNext"
+                    Background="{DynamicResource BorderBrush}" ToolTip="Drag to resize the preview and command panes"/>
       <Border Grid.Row="2" Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="10">
         <Grid>
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
@@ -2026,8 +2174,8 @@ function Stop-Queue {
 
               <Separator/>
               <TextBlock Text="PREVIEW BACKEND" Foreground="{DynamicResource AccentTextBrush}" FontWeight="Bold"/>
-              <TextBlock Text="HWEncVppPreview.Cli.exe (not the graphical HWEncVppPreview.exe)" Foreground="{DynamicResource MutedTextBrush}" FontSize="11" TextWrapping="Wrap" Margin="0,8,0,4"/>
-              <DockPanel><Button x:Name="btn_cli_browse" Content="Browse..." DockPanel.Dock="Right"/><TextBox x:Name="txt_preview_cli" ToolTip="Empty: auto-detect beside the script/encoder, in preview-cli, or on PATH."/></DockPanel>
+              <TextBlock Text="HWEncVppPreviewCLI.exe (command-line preview backend)" Foreground="{DynamicResource MutedTextBrush}" FontSize="11" TextWrapping="Wrap" Margin="0,8,0,4"/>
+              <DockPanel><Button x:Name="btn_cli_browse" Content="Browse..." DockPanel.Dock="Right"/><TextBox x:Name="txt_preview_cli" ToolTip="Empty: auto-detect beside the selected encoder or script, in preview subfolders, or on PATH."/></DockPanel>
               <TextBlock Text="Leave empty for automatic discovery. Only preview requires the CLI; video encoding still uses the selected rigaya encoder directly." Foreground="{DynamicResource MutedTextBrush}" FontSize="11" TextWrapping="Wrap" Margin="0,6,0,0"/>
             </StackPanel></ScrollViewer>
           </TabItem>
@@ -2163,7 +2311,7 @@ $btn_log_copy.Add_Click({ try { [Windows.Clipboard]::SetText($txt_log.Text) } ca
 $btn_cli_browse.Add_Click({
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
     try {
-        $dialog.Title = 'Select HWEncVppPreview.Cli.exe'; $dialog.Filter = 'Preview CLI|HWEncVppPreview.Cli.exe|Executables|*.exe'
+        $dialog.Title = 'Select HWEncVppPreviewCLI.exe'; $dialog.Filter = 'Preview CLI|HWEncVppPreviewCLI.exe|Executables|*.exe'
         if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $txt_preview_cli.Text = $dialog.FileName }
     } finally { $dialog.Dispose() }
 })
@@ -2185,7 +2333,7 @@ $cmb_mode.Add_SelectionChanged({
     Update-CommandPreview
 })
 $preview_grid.Add_MouseLeftButtonDown({ param($sender, $eventArgs)
-    if (-not $img_original.Source -or -not $img_processed.Source) { return }
+    if ($Script:NullComparison -or -not $img_original.Source -or -not $img_processed.Source) { return }
     [void]$sender.CaptureMouse(); Set-SplitFromMouse ($eventArgs.GetPosition($sender)); $eventArgs.Handled = $true
 })
 $preview_grid.Add_MouseMove({ param($sender, $eventArgs)
@@ -2253,6 +2401,11 @@ $btn_preview.Add_Click({
 })
 $btn_preview_prev.Add_Click({ Step-PreviewFrame -Direction -1 })
 $btn_preview_next.Add_Click({ Step-PreviewFrame -Direction 1 })
+$btn_preview_mode.Add_Click({
+    $Script:NullComparison = -not $Script:NullComparison
+    $btn_preview_mode.Content = if ($Script:NullComparison) { 'Null' } else { 'Normal' }
+    Update-PreviewComparison
+})
 $txt_preview_time.Add_TextChanged({ Schedule-Preview })
 $txt_preview_cli.Add_TextChanged({ Reset-PreviewFrameRate; Schedule-Preview })
 $txt_input.Add_TextChanged({ Reset-PreviewFrameRate; Suggest-Output; Update-CommandPreview; Schedule-Preview })
