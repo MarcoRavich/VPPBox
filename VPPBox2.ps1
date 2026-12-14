@@ -491,55 +491,105 @@ namespace VppBox07 {
         }
         public void Cancel() { cancellation.Cancel(); }
     }
-    public sealed class DifferenceFrame {
-        public int Width, Height, DifferentPixels;
+    public sealed class SimilarityFrame {
+        public int Width, Height;
+        public double MeanSsim;
         public byte[] Bgra;
     }
-    public static class PixelDifference {
-        const double Threshold = 0.1;
-        const double MaximumDelta = 35215.0 * Threshold * Threshold;
-        public static DifferenceFrame Compare(byte[] before, int beforeWidth, int beforeHeight,
+    public static class StructuralSimilarity {
+        const double K1 = 0.01;
+        const double K2 = 0.03;
+        const double DynamicRange = 255.0;
+        public static SimilarityFrame Compare(byte[] before, int beforeWidth, int beforeHeight,
             byte[] after, int afterWidth, int afterHeight, CancellationToken token) {
             if (before == null || after == null || beforeWidth <= 0 || beforeHeight <= 0 || afterWidth <= 0 || afterHeight <= 0)
-                throw new ArgumentException("Null comparison received invalid frame data or dimensions.");
+                throw new ArgumentException("SSIM comparison received invalid frame data or dimensions.");
             long beforeBytes = (long)beforeWidth * beforeHeight * 4;
             long afterBytes = (long)afterWidth * afterHeight * 4;
             if (beforeBytes != before.Length || afterBytes != after.Length || afterBytes > Int32.MaxValue)
-                throw new ArgumentException("Null comparison frame buffers do not match their dimensions.");
-            var result = new DifferenceFrame { Width = afterWidth, Height = afterHeight, Bgra = new byte[(int)afterBytes] };
+                throw new ArgumentException("SSIM comparison frame buffers do not match their dimensions.");
             byte[] alignedBefore = before;
             if (beforeWidth != afterWidth || beforeHeight != afterHeight)
                 alignedBefore = ScaleBgra(before, beforeWidth, beforeHeight, afterWidth, afterHeight, token);
-            int different = 0;
-            for (int y = 0; y < afterHeight; ++y) {
+            int factor = Math.Max(1, (int)Math.Round((double)Math.Min(afterWidth, afterHeight) / 256.0));
+            int width = (afterWidth + factor - 1) / factor;
+            int height = (afterHeight + factor - 1) / factor;
+            var beforeGray = DownsampleGray(alignedBefore, afterWidth, afterHeight, width, height, factor, token);
+            var afterGray = DownsampleGray(after, afterWidth, afterHeight, width, height, factor, token);
+            int window = Math.Min(11, Math.Min(width, height));
+            if ((window & 1) == 0) --window;
+            int radius = window / 2;
+            var weights = new double[window * window];
+            double weightSum = 0;
+            for (int wy = -radius; wy <= radius; ++wy) {
+                for (int wx = -radius; wx <= radius; ++wx) {
+                    double weight = Math.Exp(-(wx * wx + wy * wy) / (2.0 * 1.5 * 1.5));
+                    weights[(wy + radius) * window + wx + radius] = weight;
+                    weightSum += weight;
+                }
+            }
+            for (int i = 0; i < weights.Length; ++i) weights[i] /= weightSum;
+            double c1 = K1 * DynamicRange; c1 *= c1;
+            double c2 = K2 * DynamicRange; c2 *= c2;
+            var result = new SimilarityFrame { Width = width, Height = height, Bgra = new byte[checked(width * height * 4)] };
+            double totalSsim = 0;
+            for (int y = 0; y < height; ++y) {
                 token.ThrowIfCancellationRequested();
-                int row = y * afterWidth;
-                for (int x = 0; x < afterWidth; ++x) {
-                    int pos = (row + x) * 4;
-                    double r = alignedBefore[pos + 2] - after[pos + 2];
-                    double g = alignedBefore[pos + 1] - after[pos + 1];
-                    double b = alignedBefore[pos] - after[pos];
-                    double luma = 0.29889531 * r + 0.58662247 * g + 0.11448223 * b;
-                    double i = 0.59597799 * r - 0.27417610 * g - 0.32180189 * b;
-                    double q = 0.21147017 * r - 0.52261711 * g + 0.31114694 * b;
-                    double delta = 0.5053 * luma * luma + 0.299 * i * i + 0.1957 * q * q;
-                    if (delta > MaximumDelta) {
-                        if (luma >= 0) {
-                            result.Bgra[pos] = 32; result.Bgra[pos + 1] = 32; result.Bgra[pos + 2] = 255;
-                        } else {
-                            result.Bgra[pos] = 255; result.Bgra[pos + 1] = 96; result.Bgra[pos + 2] = 0;
+                for (int x = 0; x < width; ++x) {
+                    double meanBefore = 0, meanAfter = 0, squareBefore = 0, squareAfter = 0, product = 0;
+                    for (int wy = -radius; wy <= radius; ++wy) {
+                        int py = Math.Max(0, Math.Min(height - 1, y + wy));
+                        for (int wx = -radius; wx <= radius; ++wx) {
+                            int px = Math.Max(0, Math.Min(width - 1, x + wx));
+                            int index = py * width + px;
+                            double a = beforeGray[index], b = afterGray[index];
+                            double weight = weights[(wy + radius) * window + wx + radius];
+                            meanBefore += a * weight; meanAfter += b * weight;
+                            squareBefore += a * a * weight; squareAfter += b * b * weight;
+                            product += a * b * weight;
                         }
-                        ++different;
-                    } else {
-                        double gray = 0.29889531 * alignedBefore[pos + 2] + 0.58662247 * alignedBefore[pos + 1] + 0.11448223 * alignedBefore[pos];
-                        byte background = (byte)Math.Max(0, Math.Min(255, Math.Round(255 + (gray - 255) * 0.1)));
-                        result.Bgra[pos] = background; result.Bgra[pos + 1] = background; result.Bgra[pos + 2] = background;
                     }
+                    double varianceBefore = squareBefore - meanBefore * meanBefore;
+                    double varianceAfter = squareAfter - meanAfter * meanAfter;
+                    double covariance = product - meanBefore * meanAfter;
+                    double numerator = (2 * meanBefore * meanAfter + c1) * (2 * covariance + c2);
+                    double denominator = (meanBefore * meanBefore + meanAfter * meanAfter + c1) *
+                        (varianceBefore + varianceAfter + c2);
+                    double similarity = denominator > 0 ? numerator / denominator : 1.0;
+                    totalSsim += similarity;
+                    double severity = Math.Max(0, Math.Min(1, 1 - similarity));
+                    double tint = Math.Min(0.9, severity * 3.0);
+                    byte gray = (byte)Math.Max(0, Math.Min(255, Math.Round(
+                        245 + (beforeGray[y * width + x] - 245) * 0.1)));
+                    int pos = (y * width + x) * 4;
+                    result.Bgra[pos] = (byte)Math.Round(gray * (1 - tint) + 32 * tint);
+                    result.Bgra[pos + 1] = (byte)Math.Round(gray * (1 - tint) + 32 * tint);
+                    result.Bgra[pos + 2] = (byte)Math.Round(gray * (1 - tint) + 255 * tint);
                     result.Bgra[pos + 3] = 255;
                 }
             }
-            result.DifferentPixels = different;
+            result.MeanSsim = totalSsim / ((double)width * height);
             return result;
+        }
+        static byte[] DownsampleGray(byte[] source, int sourceWidth, int sourceHeight, int width, int height, int factor, CancellationToken token) {
+            var output = new byte[checked(width * height)];
+            for (int y = 0; y < height; ++y) {
+                token.ThrowIfCancellationRequested();
+                int y0 = y * factor, y1 = Math.Min(y0 + factor, sourceHeight);
+                for (int x = 0; x < width; ++x) {
+                    int x0 = x * factor, x1 = Math.Min(x0 + factor, sourceWidth);
+                    long sum = 0; int count = 0;
+                    for (int sy = y0; sy < y1; ++sy) {
+                        for (int sx = x0; sx < x1; ++sx) {
+                            int pos = (sy * sourceWidth + sx) * 4;
+                            sum += (int)Math.Round(0.29894 * source[pos + 2] + 0.58704 * source[pos + 1] + 0.11402 * source[pos]);
+                            ++count;
+                        }
+                    }
+                    output[y * width + x] = (byte)((sum + count / 2) / count);
+                }
+            }
+            return output;
         }
         static byte[] ScaleBgra(byte[] source, int sourceWidth, int sourceHeight, int width, int height, CancellationToken token) {
             var output = new byte[checked(width * height * 4)];
@@ -566,14 +616,14 @@ namespace VppBox07 {
             return output;
         }
     }
-    public sealed class DifferenceJob {
+    public sealed class SimilarityJob {
         readonly CancellationTokenSource cancellation = new CancellationTokenSource();
-        public Task<DifferenceFrame> Completion { get; private set; }
-        DifferenceJob() { }
-        public static DifferenceJob Start(byte[] before, int beforeWidth, int beforeHeight,
+        public Task<SimilarityFrame> Completion { get; private set; }
+        SimilarityJob() { }
+        public static SimilarityJob Start(byte[] before, int beforeWidth, int beforeHeight,
             byte[] after, int afterWidth, int afterHeight) {
-            var job = new DifferenceJob();
-            job.Completion = Task.Run(() => PixelDifference.Compare(before, beforeWidth, beforeHeight,
+            var job = new SimilarityJob();
+            job.Completion = Task.Run(() => StructuralSimilarity.Compare(before, beforeWidth, beforeHeight,
                 after, afterWidth, afterHeight, job.cancellation.Token));
             return job;
         }
@@ -1298,6 +1348,7 @@ function Get-FileIdentity([string]$Path) {
 function Clear-PreviewDisplay([string]$Message) {
     $img_original.Source = $null; $img_processed.Source = $null
     $img_difference.Source = $null; $img_difference.Visibility = 'Collapsed'
+    $difference_layer.Visibility = 'Collapsed'
     $original_layer.Visibility = 'Visible'
     $divider.Visibility = 'Collapsed'; $labels.Visibility = 'Collapsed'
     $Script:PreviewDisplay = $null
@@ -1324,7 +1375,7 @@ function Cancel-Preview {
     if ($Script:PvTimer) { $Script:PvTimer.Stop() }
     if ($pv.Job) { $pv.Job.Cancel() }
     if ($pv.FrameJob) { $pv.FrameJob.Cancel() }
-    if ($pv.DifferenceJob) { $pv.DifferenceJob.Cancel() }
+    if ($pv.SimilarityJob) { $pv.SimilarityJob.Cancel() }
     Remove-PvFiles $pv
     $Script:Pv = @{ Busy = $false }
     $btn_preview.IsEnabled = $true
@@ -1367,22 +1418,24 @@ function Update-PreviewComparison {
     if (-not $display) { return }
     $source = $display.Source; $processed = $display.Processed
     $pv = $Script:Pv
-    if ($pv.DifferenceJob) { $pv.DifferenceJob.Cancel() }
+    if ($pv.SimilarityJob) { $pv.SimilarityJob.Cancel() }
     $Script:PvTimer.Stop()
     $Script:Pv = @{ Busy = $false }
     $img_original.Source = $source.Bitmap
     $img_processed.Source = $processed.Bitmap
     $img_difference.Source = $null
     $img_difference.Visibility = 'Collapsed'
+    $difference_layer.Visibility = 'Collapsed'
+    $original_layer.Visibility = 'Visible'
     $txt_preview_placeholder.Visibility = 'Collapsed'
     $btn_preview_mode.Content = if ($Script:NullComparison) { 'Null' } else { 'Normal' }
+    $lbl_preview_before.Text = 'Source'
+    $lbl_preview_after.Text = if ($Script:NullComparison) { 'SSIM map' } else { 'VPP processed' }
     if ($Script:NullComparison) {
-        $original_layer.Visibility = 'Collapsed'
-        $divider.Visibility = 'Collapsed'; $labels.Visibility = 'Collapsed'
-        $lbl_preview_status.Text = 'Computing pixel difference...'
-        $lbl_preview_status.ToolTip = 'Pixelmatch-style perceptual comparison; small color variations below threshold are suppressed.'
-        $Script:Pv = @{ Busy = $true; Gen = $Script:PreviewGeneration; Stage = 'difference'; Source = $source; Processed = $processed;
-            DifferenceJob = [VppBox07.DifferenceJob]::Start($source.Bgra, [int]$source.Width, [int]$source.Height,
+        $lbl_preview_status.Text = 'Computing SSIM score and map...'
+        $lbl_preview_status.ToolTip = 'The left pane remains the source; the right VPP pane shows the local structural-similarity map.'
+        $Script:Pv = @{ Busy = $true; Gen = $Script:PreviewGeneration; Stage = 'similarity'; Source = $source; Processed = $processed;
+            SimilarityJob = [VppBox07.SimilarityJob]::Start($source.Bgra, [int]$source.Width, [int]$source.Height,
                 $processed.Bgra, [int]$processed.Width, [int]$processed.Height) }
         $btn_preview.IsEnabled = $true
         $Script:PvTimer.Start()
@@ -1400,18 +1453,19 @@ function Poll-Preview {
     if (-not $pv.Busy) { return }
     if ($pv.Gen -ne $Script:PreviewGeneration) { Cancel-Preview; return }
     try {
-        if ($pv.DifferenceJob) {
-            if (-not $pv.DifferenceJob.Completion.IsCompleted) { return }
-            $difference = $pv.DifferenceJob.Completion.GetAwaiter().GetResult()
+        if ($pv.SimilarityJob) {
+            if (-not $pv.SimilarityJob.Completion.IsCompleted) { return }
+            $similarity = $pv.SimilarityJob.Completion.GetAwaiter().GetResult()
             $sar = [double]$pv.Processed.SarNum / $pv.Processed.SarDen
-            $bitmap = [Windows.Media.Imaging.BitmapSource]::Create($difference.Width, $difference.Height, (96.0 / $sar), 96,
-                [Windows.Media.PixelFormats]::Bgra32, $null, $difference.Bgra, $difference.Width * 4)
+            $bitmap = [Windows.Media.Imaging.BitmapSource]::Create($similarity.Width, $similarity.Height, (96.0 / $sar), 96,
+                [Windows.Media.PixelFormats]::Bgra32, $null, $similarity.Bgra, $similarity.Width * 4)
             $bitmap.Freeze()
             $img_difference.Source = $bitmap
             $img_difference.Visibility = 'Visible'
-            $lbl_preview_status.Text = 'Null diff: {0:N0} pixels ({1:P2})' -f $difference.DifferentPixels, ($difference.DifferentPixels / ([double]$difference.Width * $difference.Height))
-            $lbl_preview_status.ToolTip = ('Red/blue pixels differ from the source above the perceptual threshold. {0:N0} of {1:N0} pixels differ.' -f
-                $difference.DifferentPixels, ([long]$difference.Width * $difference.Height))
+            $difference_layer.Visibility = 'Visible'
+            $lbl_preview_status.Text = 'Null SSIM: {0:F4}' -f $similarity.MeanSsim
+            $lbl_preview_status.ToolTip = ('Mean structural similarity: {0:F6}. Lower-similarity regions are tinted red in the map on the VPP side; 1.0 indicates identical structure.' -f $similarity.MeanSsim)
+            Update-Comparison
             Stop-Preview ''
             return
         }
@@ -1513,17 +1567,19 @@ function Get-PreviewBounds {
 }
 function Update-Comparison {
     if (-not $preview_grid -or $preview_grid.ActualWidth -le 0 -or $preview_grid.ActualHeight -le 0) { return }
-    if ($Script:NullComparison) { $divider.Visibility = 'Collapsed'; $labels.Visibility = 'Collapsed'; return }
-    if (-not $img_original.Source -or -not $img_processed.Source) { $divider.Visibility = 'Collapsed'; $labels.Visibility = 'Collapsed'; return }
+    if (-not $img_original.Source -or -not $img_processed.Source) {
+        $divider.Visibility = 'Collapsed'; $labels.Visibility = 'Collapsed'
+        return
+    }
     $b = Get-PreviewBounds
     $x = $b.Ox + $b.W * $Script:SplitPosition
     $clip_original.Rect = New-Object System.Windows.Rect(0, 0, $x, $b.GH)
+    $clip_difference.Rect = New-Object System.Windows.Rect($x, 0, ($b.GW - $x), $b.GH)
     $divider.Height = $b.H; $divider.Margin = New-Object System.Windows.Thickness(($x - 1.5), $b.Oy, 0, 0)
     $labels.Margin = New-Object System.Windows.Thickness($b.Ox, $b.Oy, $b.Ox, $b.Oy)
     $divider.Visibility = 'Visible'; $labels.Visibility = 'Visible'
 }
 function Set-SplitFromMouse($Point) {
-    if ($Script:NullComparison) { return }
     $b = Get-PreviewBounds
     if ($b.W -le 0) { return }
     $Script:SplitPosition = [Math]::Max(0.0, [Math]::Min(1.0, ($Point.X - $b.Ox) / $b.W))
@@ -2053,7 +2109,7 @@ function Stop-Queue {
             <TextBox x:Name="txt_preview_time" Grid.Column="2" Text="00:00:01.000" Width="110" VerticalAlignment="Center" ToolTip="HH:MM:SS.mmm, MM:SS.mmm or seconds"/>
             <Button x:Name="btn_preview_next" Grid.Column="3" Content="▶" IsEnabled="False" ToolTip="Next source frame"/>
             <Button x:Name="btn_preview" Grid.Column="4" Content="Refresh"/>
-            <Button x:Name="btn_preview_mode" Grid.Column="5" Content="Normal" ToolTip="Switch between normal wipe and pixel-difference (null) comparison"/>
+            <Button x:Name="btn_preview_mode" Grid.Column="5" Content="Normal" ToolTip="Switch the VPP side between the processed frame and its SSIM similarity map"/>
           </Grid>
           <Border Grid.Row="1" Background="{DynamicResource PreviewBackgroundBrush}" CornerRadius="6" ClipToBounds="True">
             <Grid x:Name="preview_grid" Background="Transparent" Cursor="SizeWE" ClipToBounds="True" ToolTip="Drag inside the image to move the comparison divider.">
@@ -2062,11 +2118,14 @@ function Stop-Queue {
                 <Grid.Clip><RectangleGeometry x:Name="clip_original"/></Grid.Clip>
                 <Image x:Name="img_original" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
               </Grid>
-              <Image x:Name="img_difference" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" Visibility="Collapsed" IsHitTestVisible="False"/>
+              <Grid x:Name="difference_layer" Visibility="Collapsed" IsHitTestVisible="False">
+                <Grid.Clip><RectangleGeometry x:Name="clip_difference"/></Grid.Clip>
+                <Image x:Name="img_difference" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
+              </Grid>
               <Border x:Name="divider" Width="3" Background="{DynamicResource PreviewDividerBrush}" HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="False" Opacity="0.85" Visibility="Collapsed"/>
               <Grid x:Name="labels" IsHitTestVisible="False" Visibility="Collapsed">
-                <TextBlock Text="Source" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="10" Padding="7,3" Background="{DynamicResource OverlayBackgroundBrush}" Foreground="{DynamicResource OverlayTextBrush}"/>
-                <TextBlock Text="VPP processed" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="10" Padding="7,3" Background="{DynamicResource OverlayAccentBrush}" Foreground="{DynamicResource OverlayTextBrush}"/>
+                <TextBlock x:Name="lbl_preview_before" Text="Source" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="10" Padding="7,3" Background="{DynamicResource OverlayBackgroundBrush}" Foreground="{DynamicResource OverlayTextBrush}"/>
+                <TextBlock x:Name="lbl_preview_after" Text="VPP processed" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="10" Padding="7,3" Background="{DynamicResource OverlayAccentBrush}" Foreground="{DynamicResource OverlayTextBrush}"/>
               </Grid>
               <TextBlock x:Name="txt_preview_placeholder" Text="Choose a video and a time. Preview uses HWEncVppPreviewCLI.exe; configure its path in Settings. Drag inside the image to compare before and after."
                  TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{DynamicResource PreviewTextBrush}" IsHitTestVisible="False" MaxWidth="380" Margin="14"/>
@@ -2333,7 +2392,7 @@ $cmb_mode.Add_SelectionChanged({
     Update-CommandPreview
 })
 $preview_grid.Add_MouseLeftButtonDown({ param($sender, $eventArgs)
-    if ($Script:NullComparison -or -not $img_original.Source -or -not $img_processed.Source) { return }
+    if (-not $img_original.Source -or -not $img_processed.Source) { return }
     [void]$sender.CaptureMouse(); Set-SplitFromMouse ($eventArgs.GetPosition($sender)); $eventArgs.Handled = $true
 })
 $preview_grid.Add_MouseMove({ param($sender, $eventArgs)
