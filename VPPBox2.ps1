@@ -1247,7 +1247,7 @@ function Start-PvAttempt {
     [void][IO.Directory]::CreateDirectory($pv.Directory)
     $pv.Out = Join-Path $pv.Directory 'segment.y4m'
     $a = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($part in @('--enc', $pv.Exe, '--input', $pv.Input, '--time', $pv.Time, '--mode', 'auto',
+    foreach ($part in @('--enc', $pv.Exe, '--input', $pv.Input, '--time', $pv.Time,
         '--input-args', $pv.Decoder, '--pre-margin', (Fmt-Num $PreviewPreMarginSeconds), '--post-margin', (Fmt-Num $PreviewPostMarginSeconds),
         '--watchdog-seconds', '30', '--dump-y4m', $pv.Out)) { $a.Add([string]$part) }
     if ($pv.Stage -eq 'vpp') { $a.Add('--vpp'); $a.Add((Command-LineText $pv.Filters)) }
