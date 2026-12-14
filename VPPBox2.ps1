@@ -36,6 +36,43 @@ $Script:Pv = @{ Busy = $false }
 $Script:PvCache = @{ SrcKey = ''; Source = $null; PrcKey = ''; Processed = $null }
 $Script:PreviewFrameRate = 0.0
 $Script:NullComparison = $false
+$Script:AnalysisMode = 'struct-ssim'
+$Script:AnalysisCategories = @(
+    @{ Id='difference'; Label='◐ Difference'; Modes=@(
+        @{Id='diff-debug';Label='Debug (Solid Red)'}, @{Id='diff-absolute';Label='Absolute Difference'}, @{Id='diff-perceptual';Label='Perceptual (Delta E)'},
+        @{Id='diff-luminance';Label='Luminance Only'}, @{Id='diff-chroma';Label='Chroma Only'}, @{Id='diff-threshold';Label='Binary Threshold'},
+        @{Id='diff-amplified';Label='Amplified'}, @{Id='diff-wipe';Label='Wipe (A/B Split)'}, @{Id='diff-wipe-horizontal';Label='Wipe Horizontal'},
+        @{Id='diff-split';Label='Side by Side'}) },
+    @{ Id='structural'; Label='▦ Structural'; Modes=@(
+        @{Id='struct-ssim';Label='SSIM Map'}, @{Id='struct-edge';Label='Edge Comparison'}, @{Id='struct-gradient';Label='Gradient Difference'},
+        @{Id='struct-contrast';Label='Local Contrast'}, @{Id='struct-block';Label='Block Difference'}) },
+    @{ Id='color'; Label='◈ Color'; Modes=@(
+        @{Id='color-hue';Label='Hue Difference'}, @{Id='color-saturation';Label='Saturation Map'}, @{Id='color-false';Label='False Color'},
+        @{Id='color-channels';Label='Channel Split'}, @{Id='color-histogram';Label='Histogram Overlay'}) },
+    @{ Id='professional'; Label='◎ Professional'; Modes=@(
+        @{Id='pro-anaglyph';Label='Anaglyph 3D'}, @{Id='pro-checkerboard';Label='Checkerboard'}, @{Id='pro-onion';Label='Onion Skin'},
+        @{Id='pro-loupe';Label='Wipe with Loupe'}, @{Id='pro-frequency';Label='Frequency Split'}, @{Id='pro-mask';Label='Difference Mask'}) },
+    @{ Id='video'; Label='▶ Video'; Modes=@(
+        @{Id='video-temporal';Label='Temporal Difference'}, @{Id='video-motion';Label='Motion Vectors'}, @{Id='video-flicker';Label='Flicker Detection'},
+        @{Id='video-blend';Label='Frame Blend'}) },
+    @{ Id='weighting'; Label='⚖ Weighted'; Modes=@(
+        @{Id='weight-saliency';Label='Saliency Map'}, @{Id='weight-edge';Label='Edge Importance'}, @{Id='weight-ssim';Label='Weighted SSIM'}) },
+    @{ Id='analysis'; Label='🔬 Analysis'; Modes=@(
+        @{Id='analysis-multiscale-edge';Label='Multi-Scale Edge'}, @{Id='analysis-local-contrast';Label='Local Contrast Map'},
+        @{Id='analysis-gradient-direction';Label='Gradient Direction'}, @{Id='analysis-direction-histogram';Label='Direction Histogram'},
+        @{Id='analysis-optical-flow';Label='Optical Flow'}, @{Id='analysis-optical-flow-8';Label='Optical Flow (8x8)'},
+        @{Id='analysis-optical-flow-32';Label='Optical Flow (32x32)'}, @{Id='analysis-fft-magnitude';Label='FFT Magnitude'},
+        @{Id='analysis-fft-phase';Label='FFT Phase'}, @{Id='analysis-bandpass-low';Label='Low-Pass Filter'},
+        @{Id='analysis-bandpass-high';Label='High-Pass Filter'}, @{Id='analysis-bandpass-band';Label='Band-Pass Filter'},
+        @{Id='analysis-temporal-noise';Label='Temporal Noise'}, @{Id='analysis-noise-variance';Label='Noise Variance Map'},
+        @{Id='analysis-diff-accumulator';Label='Difference Accumulator'}, @{Id='analysis-diff-accumulator-avg';Label='Diff Accumulator (Avg)'},
+        @{Id='analysis-motion-history';Label='Motion History'}) },
+    @{ Id='exposure'; Label='☀ Exposure'; Modes=@(
+        @{Id='exposure-false-color';Label='False Color'}, @{Id='exposure-false-color-compare';Label='False Color Compare'},
+        @{Id='exposure-focus-peak';Label='Focus Peaking'}, @{Id='exposure-focus-peak-compare';Label='Focus Peak Compare'},
+        @{Id='exposure-zebra';Label='Zebra Stripes'}, @{Id='exposure-zebra-compare';Label='Zebra Compare'},
+        @{Id='exposure-zone-system';Label='Zone System'}, @{Id='exposure-zone-compare';Label='Zone Compare'}) }
+)
 $Script:PreviewDisplay = $null
 function Brush([string]$Color) {
     if (-not $Script:BrushCache.ContainsKey($Color)) {
@@ -491,55 +528,355 @@ namespace VppBox07 {
         }
         public void Cancel() { cancellation.Cancel(); }
     }
-    public sealed class DifferenceFrame {
-        public int Width, Height, DifferentPixels;
+    public sealed class AnalysisFrame {
+        public int Width, Height;
+        public double MeanSsim, MeanDifference;
+        public bool HasSsim;
         public byte[] Bgra;
     }
-    public static class PixelDifference {
-        const double Threshold = 0.1;
-        const double MaximumDelta = 35215.0 * Threshold * Threshold;
-        public static DifferenceFrame Compare(byte[] before, int beforeWidth, int beforeHeight,
-            byte[] after, int afterWidth, int afterHeight, CancellationToken token) {
+    public static class AnalysisRenderer {
+        const double C1 = 6.5025;
+        const double C2 = 58.5225;
+        public static AnalysisFrame Render(byte[] before, int beforeWidth, int beforeHeight,
+            byte[] after, int afterWidth, int afterHeight, string mode, double amplification,
+            double threshold, double opacity, int blockSize, CancellationToken token) {
             if (before == null || after == null || beforeWidth <= 0 || beforeHeight <= 0 || afterWidth <= 0 || afterHeight <= 0)
-                throw new ArgumentException("Null comparison received invalid frame data or dimensions.");
+                throw new ArgumentException("Analysis comparison received invalid frame data or dimensions.");
             long beforeBytes = (long)beforeWidth * beforeHeight * 4;
             long afterBytes = (long)afterWidth * afterHeight * 4;
             if (beforeBytes != before.Length || afterBytes != after.Length || afterBytes > Int32.MaxValue)
-                throw new ArgumentException("Null comparison frame buffers do not match their dimensions.");
-            var result = new DifferenceFrame { Width = afterWidth, Height = afterHeight, Bgra = new byte[(int)afterBytes] };
+                throw new ArgumentException("Analysis frame buffers do not match their dimensions.");
             byte[] alignedBefore = before;
             if (beforeWidth != afterWidth || beforeHeight != afterHeight)
                 alignedBefore = ScaleBgra(before, beforeWidth, beforeHeight, afterWidth, afterHeight, token);
-            int different = 0;
-            for (int y = 0; y < afterHeight; ++y) {
+            int factor = Math.Max(1, (int)Math.Ceiling((double)Math.Min(afterWidth, afterHeight) / 256.0));
+            int width = (afterWidth + factor - 1) / factor;
+            int height = (afterHeight + factor - 1) / factor;
+            byte[] a = Downsample(alignedBefore, afterWidth, afterHeight, width, height, factor, token);
+            byte[] b = Downsample(after, afterWidth, afterHeight, width, height, factor, token);
+            var result = new AnalysisFrame { Width = width, Height = height, Bgra = new byte[checked(width * height * 4)] };
+            double amp = Math.Max(0.1, Math.Min(100.0, amplification));
+            double cut = Math.Max(0.0, Math.Min(0.5, threshold));
+            double blend = Math.Max(0.0, Math.Min(1.0, opacity));
+            blockSize = Math.Max(4, Math.Min(32, blockSize));
+            bool needsSsim = mode == "struct-ssim" || mode == "weight-ssim";
+            var histogramA = new int[256]; var histogramB = new int[256];
+            for (int i = 0; i < width * height; ++i) {
+                ++histogramA[(int)Math.Round(Luma(a, i * 4))];
+                ++histogramB[(int)Math.Round(Luma(b, i * 4))];
+            }
+            double totalDiff = 0, totalSsim = 0;
+            double[] flowX = null, flowY = null;
+            if (mode == "video-motion" || mode.StartsWith("analysis-optical-flow", StringComparison.Ordinal))
+                BuildFlow(a, b, width, height, mode == "analysis-optical-flow-8" ? 8 : mode == "analysis-optical-flow-32" ? 32 : blockSize, token, out flowX, out flowY);
+            for (int y = 0; y < height; ++y) {
                 token.ThrowIfCancellationRequested();
-                int row = y * afterWidth;
-                for (int x = 0; x < afterWidth; ++x) {
-                    int pos = (row + x) * 4;
-                    double r = alignedBefore[pos + 2] - after[pos + 2];
-                    double g = alignedBefore[pos + 1] - after[pos + 1];
-                    double b = alignedBefore[pos] - after[pos];
-                    double luma = 0.29889531 * r + 0.58662247 * g + 0.11448223 * b;
-                    double i = 0.59597799 * r - 0.27417610 * g - 0.32180189 * b;
-                    double q = 0.21147017 * r - 0.52261711 * g + 0.31114694 * b;
-                    double delta = 0.5053 * luma * luma + 0.299 * i * i + 0.1957 * q * q;
-                    if (delta > MaximumDelta) {
-                        if (luma >= 0) {
-                            result.Bgra[pos] = 32; result.Bgra[pos + 1] = 32; result.Bgra[pos + 2] = 255;
-                        } else {
-                            result.Bgra[pos] = 255; result.Bgra[pos + 1] = 96; result.Bgra[pos + 2] = 0;
-                        }
-                        ++different;
-                    } else {
-                        double gray = 0.29889531 * alignedBefore[pos + 2] + 0.58662247 * alignedBefore[pos + 1] + 0.11448223 * alignedBefore[pos];
-                        byte background = (byte)Math.Max(0, Math.Min(255, Math.Round(255 + (gray - 255) * 0.1)));
-                        result.Bgra[pos] = background; result.Bgra[pos + 1] = background; result.Bgra[pos + 2] = background;
+                for (int x = 0; x < width; ++x) {
+                    int i = y * width + x, p = i * 4;
+                    double ar = a[p + 2] / 255.0, ag = a[p + 1] / 255.0, ab = a[p] / 255.0;
+                    double br = b[p + 2] / 255.0, bg = b[p + 1] / 255.0, bb = b[p] / 255.0;
+                    double dr = Math.Abs(ar - br), dg = Math.Abs(ag - bg), db = Math.Abs(ab - bb);
+                    double delta = (dr + dg + db) / 3.0;
+                    totalDiff += delta * 255.0;
+                    double ya = Luma(a, p) / 255.0, yb = Luma(b, p) / 255.0;
+                    double diff = Math.Min(1.0, delta * amp);
+                    double vr = 0, vg = 0, vb = 0;
+                    double originalR = (ar + br) * 0.5, originalG = (ag + bg) * 0.5, originalB = (ab + bb) * 0.5;
+                    double ssim = 1.0;
+                    if (needsSsim) { ssim = Ssim(a, b, width, height, x, y); totalSsim += ssim; }
+                    double edgeA, edgeB;
+                    if (mode == "struct-edge" || mode == "struct-gradient" || mode == "analysis-multiscale-edge" ||
+                        mode == "analysis-gradient-direction" || mode == "analysis-direction-histogram" ||
+                        mode == "exposure-focus-peak" || mode == "exposure-focus-peak-compare" || mode == "weight-saliency" || mode == "weight-edge") {
+                        edgeA = Edge(a, width, height, x, y); edgeB = Edge(b, width, height, x, y);
+                    } else { edgeA = 0; edgeB = 0; }
+                    double value = 0;
+                    if (mode == "diff-debug") { vr = 1; vg = 0; vb = 0; blend = 1; }
+                    else if (mode == "diff-absolute") { Heat(diff, out vr, out vg, out vb); }
+                    else if (mode == "diff-perceptual" || mode == "color-false") {
+                        double la, aa, ba, lb, abv, bbv;
+                        Lab(ar, ag, ab, out la, out aa, out ba); Lab(br, bg, bb, out lb, out abv, out bbv);
+                        double dc = Math.Sqrt((aa - abv) * (aa - abv) + (ba - bbv) * (ba - bbv));
+                        double dl = la - lb; double cA = Math.Sqrt(aa * aa + ba * ba), cB = Math.Sqrt(abv * abv + bbv * bbv);
+                        double dC = cA - cB; double dH = Math.Sqrt(Math.Max(0, dc * dc - dC * dC));
+                        value = Math.Min(1, Math.Sqrt(dl * dl + (dC / (1 + 0.045 * cA)) * (dC / (1 + 0.045 * cA)) +
+                            (dH / (1 + 0.015 * cA)) * (dH / (1 + 0.015 * cA))) * amp / 50.0);
+                        if (value < cut) value = 0;
+                        if (mode == "diff-perceptual") Heat(value, out vr, out vg, out vb); else Rainbow(value, out vr, out vg, out vb);
                     }
-                    result.Bgra[pos + 3] = 255;
+                    else if (mode == "diff-luminance") { Heat(Math.Min(1, Math.Abs(ya - yb) * amp), out vr, out vg, out vb); }
+                    else if (mode == "diff-chroma") {
+                        double la, aa, ba, lb, abv, bbv; Lab(ar, ag, ab, out la, out aa, out ba); Lab(br, bg, bb, out lb, out abv, out bbv);
+                        Heat(Math.Min(1, Math.Sqrt((aa - abv) * (aa - abv) + (ba - bbv) * (ba - bbv)) * amp / 128.0), out vr, out vg, out vb);
+                    }
+                    else if (mode == "diff-threshold") { if (diff >= cut) { vr = 1; vg = 0; vb = 0; } else { vr = 0; vg = 0.8; vb = 0; } }
+                    else if (mode == "diff-amplified") {
+                        vr = Clamp(0.5 + (ar - br) * amp); vg = Clamp(0.5 + (ag - bg) * amp); vb = Clamp(0.5 + (ab - bb) * amp);
+                    }
+                    else if (mode == "diff-wipe" || mode == "diff-wipe-horizontal" || mode == "diff-split") {
+                        bool useA = mode == "diff-wipe-horizontal" ? y < height / 2 : x < width / 2;
+                        vr = useA ? ar : br; vg = useA ? ag : bg; vb = useA ? ab : bb;
+                        if ((mode != "diff-wipe-horizontal" && x == width / 2) || (mode == "diff-wipe-horizontal" && y == height / 2)) { vr = 1; vg = 0.84; vb = 0; }
+                        blend = 1;
+                    }
+                    else if (mode == "struct-ssim") { Heat(Math.Min(1, (1 - ssim) * amp), out vr, out vg, out vb); }
+                    else if (mode == "struct-edge") {
+                        vr = Clamp(Math.Max(0, edgeA - edgeB) * amp * 2); vg = Clamp(Math.Min(edgeA, edgeB) * amp * 2); vb = Clamp(Math.Max(0, edgeB - edgeA) * amp * 2);
+                    }
+                    else if (mode == "struct-gradient") {
+                        double ax, ay, bx, by; Gradient(a, width, height, x, y, out ax, out ay); Gradient(b, width, height, x, y, out bx, out by);
+                        double angle = Math.Abs(Math.Atan2(ay, ax) - Math.Atan2(by, bx)); angle = Math.Min(angle, Math.PI * 2 - angle) / Math.PI;
+                        Heat(Math.Min(1, (Math.Abs(edgeA - edgeB) + angle * 0.25) * amp * 2), out vr, out vg, out vb);
+                    }
+                    else if (mode == "struct-contrast" || mode == "analysis-local-contrast") {
+                        double ca = Contrast(a, width, height, x, y, 3), cb = Contrast(b, width, height, x, y, 3);
+                        Heat(mode == "struct-contrast" ? Math.Min(1, Math.Abs(ca - cb) * amp * 5) : Math.Min(1, (ca + cb) * amp * 2), out vr, out vg, out vb);
+                    }
+                    else if (mode == "struct-block") {
+                        int cx = Math.Min(width - 1, (x / Math.Max(1, blockSize / factor)) * Math.Max(1, blockSize / factor) + Math.Max(1, blockSize / factor) / 2);
+                        int cy = Math.Min(height - 1, (y / Math.Max(1, blockSize / factor)) * Math.Max(1, blockSize / factor) + Math.Max(1, blockSize / factor) / 2);
+                        int cp = (cy * width + cx) * 4; Heat(Math.Min(1, ColorDelta(a, b, cp) * amp), out vr, out vg, out vb);
+                        if (x % Math.Max(1, blockSize / factor) == 0 || y % Math.Max(1, blockSize / factor) == 0) { vr = vg = vb = 0.3; }
+                    }
+                    else if (mode == "color-hue" || mode == "color-saturation") {
+                        double ha, sa, va, hb, sb, vbv; Hsl(ar, ag, ab, out ha, out sa, out va); Hsl(br, bg, bb, out hb, out sb, out vbv);
+                        if (mode == "color-hue") {
+                            double hd = Math.Abs(ha - hb); hd = Math.Min(hd, 1 - hd) * 2 * Math.Min(sa, sb) * amp;
+                            if (hd > cut) { double h = (ha + hb) * 0.5; Hsv(h, 1, Math.Min(1, hd), out vr, out vg, out vb); } else { vr = vg = vb = 0.2; }
+                        } else {
+                            double sd = (sa - sb) * amp; if (Math.Abs(sd) < cut) sd = 0;
+                            vr = sd > 0 ? Clamp(sd + 0.2) : 0.2; vg = sd < 0 ? Clamp(-sd + 0.2) : 0.2; vb = sd > 0 ? Clamp(sd + 0.2) : Clamp(-sd + 0.2);
+                        }
+                    }
+                    else if (mode == "color-channels") {
+                        int section = Math.Min(2, x * 3 / width); double ch = section == 0 ? ar - br : section == 1 ? ag - bg : ab - bb;
+                        if (Math.Abs(ch) < cut) { vr = vg = vb = 0.1; }
+                        else if (section == 0) { vr = ch > 0 ? Math.Abs(ch) : 0; vg = 0; vb = ch < 0 ? Math.Abs(ch) : 0; }
+                        else if (section == 1) { vr = ch < 0 ? Math.Abs(ch) : 0; vg = Math.Abs(ch); vb = ch < 0 ? Math.Abs(ch) : 0; }
+                        else { vr = ch < 0 ? Math.Abs(ch) : 0; vg = ch < 0 ? Math.Abs(ch) : 0; vb = Math.Abs(ch); }
+                    }
+                    else if (mode == "color-histogram") {
+                        int bin = Math.Max(0, Math.Min(255, (int)Math.Round(x * 255.0 / Math.Max(1, width - 1))));
+                        double lineA = y > height * 0.8 && histogramA[bin] >= histogramA.Length / Math.Max(1, width) ? 1 : 0;
+                        double lineB = y > height * 0.8 && histogramB[bin] >= histogramB.Length / Math.Max(1, width) ? 1 : 0;
+                        vr = lineA; vg = lineB; vb = lineA * 0.2;
+                        if (y <= height * 0.8) { Heat(Math.Min(1, diff * amp), out vr, out vg, out vb); }
+                    }
+                    else if (mode == "pro-anaglyph") { vr = ya; vg = yb; vb = yb; blend = 1; }
+                    else if (mode == "video-blend") {
+                        int blendMode = (int)Math.Floor(amp / 25.0);
+                        if (blendMode < 1) { vr = ar * (1 - blend) + br * blend; vg = ag * (1 - blend) + bg * blend; vb = ab * (1 - blend) + bb * blend; }
+                        else if (blendMode < 2) { vr = (ar + br) * 0.5; vg = (ag + bg) * 0.5; vb = (ab + bb) * 0.5; }
+                        else if (blendMode < 3) { vr = Math.Max(ar, br); vg = Math.Max(ag, bg); vb = Math.Max(ab, bb); }
+                        else { vr = (ar + br + dr) * 0.5; vg = (ag + bg + dg) * 0.5; vb = (ab + bb + db) * 0.5; }
+                        double motion = Math.Min(1, delta * amp * 0.1);
+                        vr = Clamp(vr + 0.1 * motion); vg = Clamp(vg + 0.05 * motion); blend = 1;
+                    }
+                    else if (mode == "pro-checkerboard") { bool chooseB = ((x / Math.Max(1, blockSize / factor)) + (y / Math.Max(1, blockSize / factor))) % 2 != 0; vr = chooseB ? br : ar; vg = chooseB ? bg : ag; vb = chooseB ? bb : ab; blend = 1; }
+                    else if (mode == "pro-onion") { vr = ar * (1 - blend * 0.7) + br * blend * 0.35; vg = ag * (1 - blend * 0.7) + bg * blend * 0.7; vb = ab * (1 - blend * 0.7) + bb * blend * 0.7; }
+                    else if (mode == "pro-loupe") {
+                        int cx = width / 2, cy = height / 2; double radius = Math.Min(width, height) * 0.2;
+                        double dx = x - cx, dy = y - cy;
+                        if (dx * dx + dy * dy < radius * radius) {
+                            int zx = Math.Max(0, Math.Min(width - 1, cx + (int)(dx / 3))), zy = Math.Max(0, Math.Min(height - 1, cy + (int)(dy / 3)));
+                            int zp = (zy * width + zx) * 4; bool chooseA = x < cx;
+                            vr = (chooseA ? a[zp + 2] : b[zp + 2]) / 255.0; vg = (chooseA ? a[zp + 1] : b[zp + 1]) / 255.0; vb = (chooseA ? a[zp] : b[zp]) / 255.0;
+                        } else if (x < width / 2) { vr = ar; vg = ag; vb = ab; } else { vr = br; vg = bg; vb = bb; }
+                        blend = 1;
+                    }
+                    else if (mode == "pro-frequency" || mode == "analysis-fft-magnitude" || mode == "analysis-bandpass-low" ||
+                        mode == "analysis-bandpass-high" || mode == "analysis-bandpass-band") {
+                        double lowA = Blur(a, width, height, x, y, 4), lowB = Blur(b, width, height, x, y, 4);
+                        double highA = Math.Abs(ya - lowA), highB = Math.Abs(yb - lowB);
+                        if (mode == "analysis-bandpass-low") Heat(Math.Min(1, Math.Abs(lowA - lowB) * amp), out vr, out vg, out vb);
+                        else if (mode == "analysis-bandpass-high" || mode == "analysis-fft-magnitude") Heat(Math.Min(1, Math.Abs(highA - highB) * amp * 4), out vr, out vg, out vb);
+                        else if (mode == "analysis-bandpass-band") Heat(Math.Min(1, (Math.Abs(lowA - lowB) + Math.Abs(highA - highB)) * amp * 2), out vr, out vg, out vb);
+                        else { vr = Clamp(lowA + (yb - lowB)); vg = Clamp(lowA + (yb - lowB)); vb = Clamp(lowA + (yb - lowB)); }
+                    }
+                    else if (mode == "pro-mask") { Heat(diff >= cut ? Math.Min(1, diff * amp) : 0, out vr, out vg, out vb); }
+                    else if (mode == "video-temporal" || mode == "analysis-temporal-noise" || mode == "analysis-diff-accumulator" ||
+                        mode == "analysis-diff-accumulator-avg" || mode == "analysis-motion-history" || mode == "video-flicker") {
+                        double motion = Math.Min(1, diff * amp * (mode == "video-flicker" ? 2 : 1));
+                        if (mode == "video-flicker") motion *= 0.5 + (ya + yb) * 0.25;
+                        if (mode == "analysis-diff-accumulator-avg") motion *= 0.5;
+                        if (mode == "analysis-motion-history") motion *= Math.Max(ya, yb);
+                        if (motion < cut) motion = 0;
+                        vr = Clamp(originalR * (1 - motion * blend) + motion * blend);
+                        vg = Clamp(originalG * (1 - motion * blend) + motion * blend * 0.3);
+                        vb = Clamp(originalB * (1 - motion * blend));
+                    }
+                    else if (mode == "video-motion" || mode.StartsWith("analysis-optical-flow", StringComparison.Ordinal)) {
+                        double fx = flowX[i] * amp / Math.Max(1, factor), fy = flowY[i] * amp / Math.Max(1, factor);
+                        double magnitude = Math.Sqrt(fx * fx + fy * fy);
+                        if (magnitude < cut * 10) { vr = vg = vb = 0.1; }
+                        else Hsv((Math.Atan2(fy, fx) + Math.PI) / (2 * Math.PI), 1, Math.Min(1, magnitude / 12), out vr, out vg, out vb);
+                    }
+                    else if (mode == "analysis-noise-variance") {
+                        double variance = Contrast(b, width, height, x, y, 2); Heat(Math.Min(1, variance * amp * 5), out vr, out vg, out vb);
+                    }
+                    else if (mode == "analysis-multiscale-edge") {
+                        double edgeDiff = Math.Abs(edgeA - edgeB) * amp * 4; Heat(Math.Min(1, edgeDiff), out vr, out vg, out vb);
+                    }
+                    else if (mode == "analysis-gradient-direction") {
+                        double ax, ay, bx, by; Gradient(a, width, height, x, y, out ax, out ay); Gradient(b, width, height, x, y, out bx, out by);
+                        double angle = Math.Abs(Math.Atan2(ay, ax) - Math.Atan2(by, bx)); angle = Math.Min(angle, Math.PI * 2 - angle);
+                        Hsv((Math.Atan2(ay + by, ax + bx) + Math.PI) / (2 * Math.PI), 0.9, Math.Min(1, (edgeA + edgeB) * amp), out vr, out vg, out vb);
+                        if (angle > cut * Math.PI * 2) { vr = Clamp(vr + angle / Math.PI * 0.5); }
+                    }
+                    else if (mode == "analysis-direction-histogram" || mode == "analysis-fft-phase") {
+                        double ax, ay, bx, by; Gradient(a, width, height, x, y, out ax, out ay); Gradient(b, width, height, x, y, out bx, out by);
+                        double angle = Math.Abs(Math.Atan2(ay, ax) - Math.Atan2(by, bx)); angle = Math.Min(angle, Math.PI * 2 - angle);
+                        Hsv((Math.Atan2(ay, ax) + Math.PI) / (2 * Math.PI), 0.7, Math.Min(1, edgeA * 4), out vr, out vg, out vb);
+                        if (angle / Math.PI > cut) { vr = Clamp(vr + angle / Math.PI * 0.5); }
+                    }
+                    else if (mode == "weight-saliency" || mode == "weight-edge" || mode == "weight-ssim") {
+                        double centerBias = Math.Exp(-(((double)x / width - 0.5) * ((double)x / width - 0.5) + ((double)y / height - 0.5) * ((double)y / height - 0.5)) * 2);
+                        double weight = Math.Min(1, edgeA * 3 + centerBias * 0.2);
+                        if (mode == "weight-saliency") Heat(Math.Min(1, (edgeA * 0.5 + delta * 0.3 + centerBias * 0.2) * amp), out vr, out vg, out vb);
+                        else if (mode == "weight-edge") Heat(Math.Min(1, delta * amp * weight * 5), out vr, out vg, out vb);
+                        else { Heat(Math.Min(1, (1 - ssim) * amp * weight), out vr, out vg, out vb); }
+                    }
+                    else if (mode.StartsWith("exposure-", StringComparison.Ordinal)) {
+                        bool compare = mode.EndsWith("-compare", StringComparison.Ordinal);
+                        bool useA = compare && x < width / 2;
+                        double lum = useA ? ya : yb;
+                        if (mode.IndexOf("false-color", StringComparison.Ordinal) >= 0) ExposureColor(lum, out vr, out vg, out vb);
+                        else if (mode.IndexOf("focus-peak", StringComparison.Ordinal) >= 0) {
+                            double edge = useA ? edgeA : edgeB;
+                            vr = Clamp((useA ? ar : br) + edge * 5); vg = Clamp((useA ? ag : bg) + edge * 5); vb = Clamp((useA ? ab : bb) + edge * 5);
+                            if (edge > cut) { vr = 1; vg = 0.1; vb = 0.7; }
+                        }
+                        else if (mode.IndexOf("zebra", StringComparison.Ordinal) >= 0) {
+                            vr = useA ? ar : br; vg = useA ? ag : bg; vb = useA ? ab : bb;
+                            if (lum > 0.9 && ((x + y) % 8 < 4)) { vr = 0; vg = 0; vb = 0; }
+                        } else {
+                            double zone = Math.Max(0, Math.Min(10, Math.Round(lum * 10))) / 10;
+                            if (compare) { double l2 = useA ? yb : ya; zone = Math.Min(1, Math.Abs(lum - l2) * amp); Heat(zone, out vr, out vg, out vb); }
+                            else vr = vg = vb = zone;
+                        }
+                        blend = compare ? 1 : blend;
+                    }
+                    else { Heat(Math.Min(1, diff * amp), out vr, out vg, out vb); }
+                    vr = Clamp(originalR * (1 - blend) + vr * blend);
+                    vg = Clamp(originalG * (1 - blend) + vg * blend);
+                    vb = Clamp(originalB * (1 - blend) + vb * blend);
+                    result.Bgra[p] = ToByte(vb); result.Bgra[p + 1] = ToByte(vg);
+                    result.Bgra[p + 2] = ToByte(vr); result.Bgra[p + 3] = 255;
                 }
             }
-            result.DifferentPixels = different;
+            result.MeanDifference = totalDiff / ((double)width * height);
+            result.HasSsim = needsSsim;
+            if (needsSsim) result.MeanSsim = totalSsim / ((double)width * height);
             return result;
+        }
+        static double Clamp(double x) { return Math.Max(0, Math.Min(1, x)); }
+        static byte ToByte(double x) { return (byte)Math.Max(0, Math.Min(255, Math.Round(Clamp(x) * 255))); }
+        static double Luma(byte[] a, int p) { return 0.2126 * a[p + 2] + 0.7152 * a[p + 1] + 0.0722 * a[p]; }
+        static double ColorDelta(byte[] a, byte[] b, int p) {
+            return (Math.Abs(a[p] - b[p]) + Math.Abs(a[p + 1] - b[p + 1]) + Math.Abs(a[p + 2] - b[p + 2])) / (3.0 * 255);
+        }
+        static int At(int x, int length) { return Math.Max(0, Math.Min(length - 1, x)); }
+        static double Gray(byte[] a, int w, int h, int x, int y) { return Luma(a, (At(y, h) * w + At(x, w)) * 4) / 255.0; }
+        static void Gradient(byte[] a, int w, int h, int x, int y, out double gx, out double gy) {
+            double tl = Gray(a,w,h,x-1,y-1), t = Gray(a,w,h,x,y-1), tr = Gray(a,w,h,x+1,y-1);
+            double l = Gray(a,w,h,x-1,y), r = Gray(a,w,h,x+1,y);
+            double bl = Gray(a,w,h,x-1,y+1), b = Gray(a,w,h,x,y+1), br = Gray(a,w,h,x+1,y+1);
+            gx = -tl - 2*l - bl + tr + 2*r + br; gy = -tl - 2*t - tr + bl + 2*b + br;
+        }
+        static double Edge(byte[] a, int w, int h, int x, int y) {
+            double gx, gy; Gradient(a,w,h,x,y,out gx,out gy); return Math.Sqrt(gx*gx + gy*gy);
+        }
+        static double Contrast(byte[] a, int w, int h, int x, int y, int radius) {
+            double sum = 0, sq = 0; int count = 0;
+            for (int dy=-radius; dy<=radius; ++dy) for (int dx=-radius; dx<=radius; ++dx) {
+                double v = Gray(a,w,h,x+dx,y+dy); sum += v; sq += v*v; ++count;
+            }
+            double mean = sum / count; return Math.Sqrt(Math.Max(0, sq / count - mean * mean));
+        }
+        static double Ssim(byte[] a, byte[] b, int w, int h, int x, int y) {
+            double ma=0, mb=0, aa=0, bb=0, ab=0, total=0;
+            for (int dy=-3; dy<=3; ++dy) for (int dx=-3; dx<=3; ++dx) {
+                int p=(At(y+dy,h)*w+At(x+dx,w))*4; double av=Luma(a,p), bv=Luma(b,p);
+                double weight=Math.Exp(-(dx*dx+dy*dy)/8.0); ma+=av*weight; mb+=bv*weight; aa+=av*av*weight; bb+=bv*bv*weight; ab+=av*bv*weight; total+=weight;
+            }
+            ma/=total; mb/=total; aa=aa/total-ma*ma; bb=bb/total-mb*mb; ab=ab/total-ma*mb;
+            return ((2*ma*mb+C1)*(2*ab+C2))/((ma*ma+mb*mb+C1)*(aa+bb+C2));
+        }
+        static double Blur(byte[] a, int w, int h, int x, int y, int radius) {
+            double sum=0; int count=0;
+            for (int dy=-radius; dy<=radius; dy+=2) for (int dx=-radius; dx<=radius; dx+=2) { sum+=Gray(a,w,h,x+dx,y+dy); ++count; }
+            return sum/count;
+        }
+        static void Lab(double r, double g, double b, out double l, out double aa, out double bb) {
+            r = r <= 0.04045 ? r/12.92 : Math.Pow((r+0.055)/1.055,2.4);
+            g = g <= 0.04045 ? g/12.92 : Math.Pow((g+0.055)/1.055,2.4);
+            b = b <= 0.04045 ? b/12.92 : Math.Pow((b+0.055)/1.055,2.4);
+            double x=(0.4124564*r+0.3575761*g+0.1804375*b)/0.95047;
+            double y=0.2126729*r+0.7151522*g+0.0721750*b;
+            double z=(0.0193339*r+0.1191920*g+0.9503041*b)/1.08883;
+            x=x>0.008856?Math.Pow(x,1.0/3.0):7.787*x+16.0/116;
+            y=y>0.008856?Math.Pow(y,1.0/3.0):7.787*y+16.0/116;
+            z=z>0.008856?Math.Pow(z,1.0/3.0):7.787*z+16.0/116;
+            l=116*y-16; aa=500*(x-y); bb=200*(y-z);
+        }
+        static void Hsl(double r, double g, double b, out double h, out double s, out double l) {
+            double max=Math.Max(r,Math.Max(g,b)), min=Math.Min(r,Math.Min(g,b)), d=max-min;
+            l=(max+min)/2; h=0; s=0; if (d==0) return;
+            s=l>0.5?d/(2-max-min):d/(max+min);
+            if (max==r) h=(g-b)/d+(g<b?6:0); else if (max==g) h=(b-r)/d+2; else h=(r-g)/d+4;
+            h/=6;
+        }
+        static void Hsv(double h, double s, double v, out double r, out double g, out double b) {
+            h=(h-Math.Floor(h))*6; int i=(int)Math.Floor(h); double f=h-i, p=v*(1-s), q=v*(1-s*f), t=v*(1-s*(1-f));
+            switch (i%6) { case 0:r=v;g=t;b=p;break; case 1:r=q;g=v;b=p;break; case 2:r=p;g=v;b=t;break; case 3:r=p;g=q;b=v;break; case 4:r=t;g=p;b=v;break; default:r=v;g=p;b=q;break; }
+        }
+        static void Heat(double value, out double r, out double g, out double b) {
+            value=Clamp(value);
+            if(value<0.25){r=0;g=0;b=value*4;}
+            else if(value<0.5){r=0;g=(value-0.25)*4;b=1-(value-0.25)*4;}
+            else if(value<0.75){r=(value-0.5)*4;g=1;b=0;}
+            else{r=1;g=1-(value-0.75)*4;b=0;}
+        }
+        static void Rainbow(double value, out double r, out double g, out double b) {
+            Hsv((1-Clamp(value))*0.8,1,1,out r,out g,out b);
+        }
+        static void ExposureColor(double y, out double r, out double g, out double b) {
+            if(y>0.95){r=1;g=0;b=1;} else if(y>0.85){r=1;g=0;b=0;} else if(y>0.65){r=1;g=1;b=0;}
+            else if(y>0.30){r=0;g=1;b=0;} else if(y>0.15){r=0;g=1;b=1;} else if(y>0.04){r=0;g=0;b=1;} else {r=0.5;g=0;b=0.5;}
+        }
+        static void BuildFlow(byte[] a, byte[] b, int w, int h, int blockSize, CancellationToken token, out double[] flowX, out double[] flowY) {
+            flowX=new double[w*h]; flowY=new double[w*h];
+            int bs=Math.Max(4,Math.Min(32,blockSize)); int search=Math.Max(2,bs/4);
+            for(int by=0;by<h;by+=bs){
+                token.ThrowIfCancellationRequested();
+                for(int bx=0;bx<w;bx+=bs){
+                    double best=Double.MaxValue; int bestX=0,bestY=0;
+                    for(int sy=-search;sy<=search;sy+=2) for(int sx=-search;sx<=search;sx+=2){
+                        double sad=0; int count=0;
+                        for(int yy=by;yy<Math.Min(h,by+bs);yy+=Math.Max(1,bs/4))
+                            for(int xx=bx;xx<Math.Min(w,bx+bs);xx+=Math.Max(1,bs/4)){
+                                int pa=(yy*w+xx)*4,pb=(At(yy+sy,h)*w+At(xx+sx,w))*4;
+                                sad+=ColorDelta(a,b,pa); ++count;
+                            }
+                        if(sad/count<best){best=sad/count;bestX=sx;bestY=sy;}
+                    }
+                    for(int yy=by;yy<Math.Min(h,by+bs);++yy) for(int xx=bx;xx<Math.Min(w,bx+bs);++xx){int i=yy*w+xx;flowX[i]=bestX;flowY[i]=bestY;}
+                }
+            }
+        }
+        static byte[] Downsample(byte[] source,int sw,int sh,int width,int height,int factor,CancellationToken token) {
+            var output=new byte[checked(width*height*4)];
+            for(int y=0;y<height;++y){
+                token.ThrowIfCancellationRequested();
+                for(int x=0;x<width;++x){
+                    int x0=x*factor,x1=Math.Min(x0+factor,sw),y0=y*factor,y1=Math.Min(y0+factor,sh),count=0;
+                    long sb=0,sg=0,sr=0;
+                    for(int sy=y0;sy<y1;++sy) for(int sx=x0;sx<x1;++sx){int p=(sy*sw+sx)*4;sb+=source[p];sg+=source[p+1];sr+=source[p+2];++count;}
+                    int q=(y*width+x)*4;output[q]=(byte)((sb+count/2)/count);output[q+1]=(byte)((sg+count/2)/count);
+                    output[q+2]=(byte)((sr+count/2)/count);output[q+3]=255;
+                }
+            }
+            return output;
         }
         static byte[] ScaleBgra(byte[] source, int sourceWidth, int sourceHeight, int width, int height, CancellationToken token) {
             var output = new byte[checked(width * height * 4)];
@@ -566,15 +903,15 @@ namespace VppBox07 {
             return output;
         }
     }
-    public sealed class DifferenceJob {
+    public sealed class AnalysisJob {
         readonly CancellationTokenSource cancellation = new CancellationTokenSource();
-        public Task<DifferenceFrame> Completion { get; private set; }
-        DifferenceJob() { }
-        public static DifferenceJob Start(byte[] before, int beforeWidth, int beforeHeight,
-            byte[] after, int afterWidth, int afterHeight) {
-            var job = new DifferenceJob();
-            job.Completion = Task.Run(() => PixelDifference.Compare(before, beforeWidth, beforeHeight,
-                after, afterWidth, afterHeight, job.cancellation.Token));
+        public Task<AnalysisFrame> Completion { get; private set; }
+        AnalysisJob() { }
+        public static AnalysisJob Start(byte[] before, int beforeWidth, int beforeHeight,
+            byte[] after, int afterWidth, int afterHeight, string mode, double amplification, double threshold, double opacity, int blockSize) {
+            var job = new AnalysisJob();
+            job.Completion = Task.Run(() => AnalysisRenderer.Render(before, beforeWidth, beforeHeight,
+                after, afterWidth, afterHeight, mode, amplification, threshold, opacity, blockSize, job.cancellation.Token));
             return job;
         }
         public void Cancel() { cancellation.Cancel(); }
@@ -1298,6 +1635,7 @@ function Get-FileIdentity([string]$Path) {
 function Clear-PreviewDisplay([string]$Message) {
     $img_original.Source = $null; $img_processed.Source = $null
     $img_difference.Source = $null; $img_difference.Visibility = 'Collapsed'
+    $difference_layer.Visibility = 'Collapsed'
     $original_layer.Visibility = 'Visible'
     $divider.Visibility = 'Collapsed'; $labels.Visibility = 'Collapsed'
     $Script:PreviewDisplay = $null
@@ -1324,7 +1662,7 @@ function Cancel-Preview {
     if ($Script:PvTimer) { $Script:PvTimer.Stop() }
     if ($pv.Job) { $pv.Job.Cancel() }
     if ($pv.FrameJob) { $pv.FrameJob.Cancel() }
-    if ($pv.DifferenceJob) { $pv.DifferenceJob.Cancel() }
+    if ($pv.AnalysisJob) { $pv.AnalysisJob.Cancel() }
     Remove-PvFiles $pv
     $Script:Pv = @{ Busy = $false }
     $btn_preview.IsEnabled = $true
@@ -1367,23 +1705,31 @@ function Update-PreviewComparison {
     if (-not $display) { return }
     $source = $display.Source; $processed = $display.Processed
     $pv = $Script:Pv
-    if ($pv.DifferenceJob) { $pv.DifferenceJob.Cancel() }
+    if ($pv.AnalysisJob) { $pv.AnalysisJob.Cancel() }
     $Script:PvTimer.Stop()
     $Script:Pv = @{ Busy = $false }
     $img_original.Source = $source.Bitmap
     $img_processed.Source = $processed.Bitmap
     $img_difference.Source = $null
     $img_difference.Visibility = 'Collapsed'
+    $difference_layer.Visibility = 'Collapsed'
+    $original_layer.Visibility = 'Visible'
     $txt_preview_placeholder.Visibility = 'Collapsed'
     $btn_preview_mode.Content = if ($Script:NullComparison) { 'Null' } else { 'Normal' }
+    $lbl_preview_before.Text = 'Source'
+    $modeItem = $cmb_analysis_mode.SelectedItem
+    $lbl_preview_after.Text = if ($Script:NullComparison -and $modeItem) { [string]$modeItem.Content } else { 'VPP processed' }
     if ($Script:NullComparison) {
-        $original_layer.Visibility = 'Collapsed'
-        $divider.Visibility = 'Collapsed'; $labels.Visibility = 'Collapsed'
-        $lbl_preview_status.Text = 'Computing pixel difference...'
-        $lbl_preview_status.ToolTip = 'Pixelmatch-style perceptual comparison; small color variations below threshold are suppressed.'
-        $Script:Pv = @{ Busy = $true; Gen = $Script:PreviewGeneration; Stage = 'difference'; Source = $source; Processed = $processed;
-            DifferenceJob = [VppBox07.DifferenceJob]::Start($source.Bgra, [int]$source.Width, [int]$source.Height,
-                $processed.Bgra, [int]$processed.Width, [int]$processed.Height) }
+        $categoryItem = $cmb_analysis_category.SelectedItem
+        $categoryLabel = if ($categoryItem) { [string]$categoryItem.Content } else { 'Analysis' }
+        $modeLabel = if ($modeItem) { [string]$modeItem.Content } else { $Script:AnalysisMode }
+        $lbl_preview_status.Text = 'Computing {0}...' -f $modeLabel
+        $lbl_preview_status.ToolTip = ('{0} / {1}; the source remains on the left and the analysis map replaces only the VPP side. Temporal modes compare the selected source and processed frames.' -f $categoryLabel, $modeLabel)
+        $Script:Pv = @{ Busy = $true; Gen = $Script:PreviewGeneration; Stage = 'analysis'; Source = $source; Processed = $processed;
+            AnalysisJob = [VppBox07.AnalysisJob]::Start($source.Bgra, [int]$source.Width, [int]$source.Height,
+                $processed.Bgra, [int]$processed.Width, [int]$processed.Height, [string]$Script:AnalysisMode,
+                [double]$sl_analysis_amplification.Value, [double]$sl_analysis_threshold.Value, [double]$sl_analysis_opacity.Value,
+                [int]$cmb_analysis_block.SelectedItem.Tag) }
         $btn_preview.IsEnabled = $true
         $Script:PvTimer.Start()
         return
@@ -1400,18 +1746,24 @@ function Poll-Preview {
     if (-not $pv.Busy) { return }
     if ($pv.Gen -ne $Script:PreviewGeneration) { Cancel-Preview; return }
     try {
-        if ($pv.DifferenceJob) {
-            if (-not $pv.DifferenceJob.Completion.IsCompleted) { return }
-            $difference = $pv.DifferenceJob.Completion.GetAwaiter().GetResult()
+        if ($pv.AnalysisJob) {
+            if (-not $pv.AnalysisJob.Completion.IsCompleted) { return }
+            $analysis = $pv.AnalysisJob.Completion.GetAwaiter().GetResult()
             $sar = [double]$pv.Processed.SarNum / $pv.Processed.SarDen
-            $bitmap = [Windows.Media.Imaging.BitmapSource]::Create($difference.Width, $difference.Height, (96.0 / $sar), 96,
-                [Windows.Media.PixelFormats]::Bgra32, $null, $difference.Bgra, $difference.Width * 4)
+            $bitmap = [Windows.Media.Imaging.BitmapSource]::Create($analysis.Width, $analysis.Height, (96.0 / $sar), 96,
+                [Windows.Media.PixelFormats]::Bgra32, $null, $analysis.Bgra, $analysis.Width * 4)
             $bitmap.Freeze()
             $img_difference.Source = $bitmap
             $img_difference.Visibility = 'Visible'
-            $lbl_preview_status.Text = 'Null diff: {0:N0} pixels ({1:P2})' -f $difference.DifferentPixels, ($difference.DifferentPixels / ([double]$difference.Width * $difference.Height))
-            $lbl_preview_status.ToolTip = ('Red/blue pixels differ from the source above the perceptual threshold. {0:N0} of {1:N0} pixels differ.' -f
-                $difference.DifferentPixels, ([long]$difference.Width * $difference.Height))
+            $difference_layer.Visibility = 'Visible'
+            if ($analysis.HasSsim) {
+                $lbl_preview_status.Text = '{0}: SSIM {1:F4}' -f [string]$cmb_analysis_mode.SelectedItem.Content, $analysis.MeanSsim
+                $lbl_preview_status.ToolTip = ('Mean structural similarity: {0:F6}; mean pixel difference: {1:F2}/255.' -f $analysis.MeanSsim, $analysis.MeanDifference)
+            } else {
+                $lbl_preview_status.Text = '{0}: mean Δ {1:F2}/255' -f [string]$cmb_analysis_mode.SelectedItem.Content, $analysis.MeanDifference
+                $lbl_preview_status.ToolTip = ('Mean absolute RGB difference: {0:F2} on a 0-255 scale.' -f $analysis.MeanDifference)
+            }
+            Update-Comparison
             Stop-Preview ''
             return
         }
@@ -1513,17 +1865,19 @@ function Get-PreviewBounds {
 }
 function Update-Comparison {
     if (-not $preview_grid -or $preview_grid.ActualWidth -le 0 -or $preview_grid.ActualHeight -le 0) { return }
-    if ($Script:NullComparison) { $divider.Visibility = 'Collapsed'; $labels.Visibility = 'Collapsed'; return }
-    if (-not $img_original.Source -or -not $img_processed.Source) { $divider.Visibility = 'Collapsed'; $labels.Visibility = 'Collapsed'; return }
+    if (-not $img_original.Source -or -not $img_processed.Source) {
+        $divider.Visibility = 'Collapsed'; $labels.Visibility = 'Collapsed'
+        return
+    }
     $b = Get-PreviewBounds
     $x = $b.Ox + $b.W * $Script:SplitPosition
     $clip_original.Rect = New-Object System.Windows.Rect(0, 0, $x, $b.GH)
+    $clip_difference.Rect = New-Object System.Windows.Rect($x, 0, ($b.GW - $x), $b.GH)
     $divider.Height = $b.H; $divider.Margin = New-Object System.Windows.Thickness(($x - 1.5), $b.Oy, 0, 0)
     $labels.Margin = New-Object System.Windows.Thickness($b.Ox, $b.Oy, $b.Ox, $b.Oy)
     $divider.Visibility = 'Visible'; $labels.Visibility = 'Visible'
 }
 function Set-SplitFromMouse($Point) {
-    if ($Script:NullComparison) { return }
     $b = Get-PreviewBounds
     if ($b.W -le 0) { return }
     $Script:SplitPosition = [Math]::Max(0.0, [Math]::Min(1.0, ($Point.X - $b.Ox) / $b.W))
@@ -2045,7 +2399,7 @@ function Stop-Queue {
       <Grid.RowDefinitions><RowDefinition x:Name="row_preview" Height="3*" MinHeight="130"/><RowDefinition Height="8"/><RowDefinition x:Name="row_command" Height="1*" MinHeight="90"/></Grid.RowDefinitions>
       <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12">
         <Grid>
-          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
           <Grid Margin="0,0,0,8">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <TextBlock Text="BEFORE / AFTER PREVIEW" FontSize="12" FontWeight="Bold" Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center"/>
@@ -2053,26 +2407,48 @@ function Stop-Queue {
             <TextBox x:Name="txt_preview_time" Grid.Column="2" Text="00:00:01.000" Width="110" VerticalAlignment="Center" ToolTip="HH:MM:SS.mmm, MM:SS.mmm or seconds"/>
             <Button x:Name="btn_preview_next" Grid.Column="3" Content="▶" IsEnabled="False" ToolTip="Next source frame"/>
             <Button x:Name="btn_preview" Grid.Column="4" Content="Refresh"/>
-            <Button x:Name="btn_preview_mode" Grid.Column="5" Content="Normal" ToolTip="Switch between normal wipe and pixel-difference (null) comparison"/>
+            <Button x:Name="btn_preview_mode" Grid.Column="5" Content="Normal" ToolTip="Switch the VPP side between the processed frame and the selected analysis map"/>
           </Grid>
-          <Border Grid.Row="1" Background="{DynamicResource PreviewBackgroundBrush}" CornerRadius="6" ClipToBounds="True">
+          <Grid Grid.Row="1" Margin="0,0,0,6">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="1.15*"/><ColumnDefinition Width="1.6*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="1.15*"/><ColumnDefinition Width="1.15*"/><ColumnDefinition Width="1.15*"/></Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0" Margin="0,0,6,3"><TextBlock Text="Category" FontSize="10" Foreground="{DynamicResource MutedTextBrush}"/><ComboBox x:Name="cmb_analysis_category" Height="25"/></StackPanel>
+            <StackPanel Grid.Column="1" Margin="0,0,6,3"><TextBlock Text="Analysis Mode" FontSize="10" Foreground="{DynamicResource MutedTextBrush}"/><ComboBox x:Name="cmb_analysis_mode" Height="25"/></StackPanel>
+            <StackPanel Grid.Column="2" Margin="0,0,6,3"><TextBlock Text="Block" FontSize="10" Foreground="{DynamicResource MutedTextBrush}"/><ComboBox x:Name="cmb_analysis_block" Height="25" SelectedIndex="1" ToolTip="Block size for block, checkerboard, and motion analysis"><ComboBoxItem Content="4" Tag="4"/><ComboBoxItem Content="8" Tag="8"/><ComboBoxItem Content="16" Tag="16"/><ComboBoxItem Content="32" Tag="32"/></ComboBox></StackPanel>
+            <StackPanel Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2" Orientation="Horizontal" Margin="0,0,10,0">
+              <TextBlock x:Name="lbl_analysis_amplification" Text="Amplification 5x" Width="100" FontSize="10" Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center"/>
+              <Slider x:Name="sl_analysis_amplification" Minimum="1" Maximum="100" Value="5" TickFrequency="1" IsSnapToTickEnabled="True" ToolTip="Difference amplification"/>
+            </StackPanel>
+            <StackPanel Grid.Row="1" Grid.Column="3" Orientation="Horizontal" Margin="0,0,10,0">
+              <TextBlock x:Name="lbl_analysis_threshold" Text="Threshold 2%" Width="86" FontSize="10" Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center"/>
+              <Slider x:Name="sl_analysis_threshold" Minimum="0" Maximum="0.5" Value="0.02" TickFrequency="0.01" ToolTip="Ignore differences below this threshold"/>
+            </StackPanel>
+            <StackPanel Grid.Row="1" Grid.Column="4" Grid.ColumnSpan="2" Orientation="Horizontal">
+              <TextBlock x:Name="lbl_analysis_opacity" Text="Overlay 85%" Width="75" FontSize="10" Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center"/>
+              <Slider x:Name="sl_analysis_opacity" Minimum="0" Maximum="1" Value="0.85" TickFrequency="0.05" ToolTip="Analysis-map overlay opacity"/>
+            </StackPanel>
+          </Grid>
+          <Border Grid.Row="2" Background="{DynamicResource PreviewBackgroundBrush}" CornerRadius="6" ClipToBounds="True">
             <Grid x:Name="preview_grid" Background="Transparent" Cursor="SizeWE" ClipToBounds="True" ToolTip="Drag inside the image to move the comparison divider.">
               <Image x:Name="img_processed" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
               <Grid x:Name="original_layer">
                 <Grid.Clip><RectangleGeometry x:Name="clip_original"/></Grid.Clip>
                 <Image x:Name="img_original" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
               </Grid>
-              <Image x:Name="img_difference" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" Visibility="Collapsed" IsHitTestVisible="False"/>
+              <Grid x:Name="difference_layer" Visibility="Collapsed" IsHitTestVisible="False">
+                <Grid.Clip><RectangleGeometry x:Name="clip_difference"/></Grid.Clip>
+                <Image x:Name="img_difference" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
+              </Grid>
               <Border x:Name="divider" Width="3" Background="{DynamicResource PreviewDividerBrush}" HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="False" Opacity="0.85" Visibility="Collapsed"/>
               <Grid x:Name="labels" IsHitTestVisible="False" Visibility="Collapsed">
-                <TextBlock Text="Source" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="10" Padding="7,3" Background="{DynamicResource OverlayBackgroundBrush}" Foreground="{DynamicResource OverlayTextBrush}"/>
-                <TextBlock Text="VPP processed" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="10" Padding="7,3" Background="{DynamicResource OverlayAccentBrush}" Foreground="{DynamicResource OverlayTextBrush}"/>
+                <TextBlock x:Name="lbl_preview_before" Text="Source" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="10" Padding="7,3" Background="{DynamicResource OverlayBackgroundBrush}" Foreground="{DynamicResource OverlayTextBrush}"/>
+                <TextBlock x:Name="lbl_preview_after" Text="VPP processed" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="10" Padding="7,3" Background="{DynamicResource OverlayAccentBrush}" Foreground="{DynamicResource OverlayTextBrush}"/>
               </Grid>
               <TextBlock x:Name="txt_preview_placeholder" Text="Choose a video and a time. Preview uses HWEncVppPreviewCLI.exe; configure its path in Settings. Drag inside the image to compare before and after."
                  TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{DynamicResource PreviewTextBrush}" IsHitTestVisible="False" MaxWidth="380" Margin="14"/>
             </Grid>
           </Border>
-          <TextBlock x:Name="lbl_preview_status" Grid.Row="2" Text="Choose a source and time" FontSize="11" Foreground="{DynamicResource MutedTextBrush}" Margin="0,7,0,0" TextTrimming="CharacterEllipsis"/>
+          <TextBlock x:Name="lbl_preview_status" Grid.Row="3" Text="Choose a source and time" FontSize="11" Foreground="{DynamicResource MutedTextBrush}" Margin="0,7,0,0" TextTrimming="CharacterEllipsis"/>
         </Grid>
       </Border>
       <GridSplitter Grid.Row="1" Height="8" HorizontalAlignment="Stretch" VerticalAlignment="Center" ResizeDirection="Rows" ResizeBehavior="PreviousAndNext"
@@ -2237,6 +2613,30 @@ foreach ($attribute in $xaml.SelectNodes('//@x:Name', $ns)) {
     if ($null -eq $control) { throw "XAML control not found: $name" }
     Set-Variable -Name $name -Value $control -Scope Script
 }
+$Script:UpdatingAnalysisControls = $true
+foreach ($category in $Script:AnalysisCategories) {
+    $item = New-Object System.Windows.Controls.ComboBoxItem
+    $item.Content = $category.Label; $item.Tag = $category.Id
+    [void]$cmb_analysis_category.Items.Add($item)
+    if ($category.Id -eq 'structural') { $cmb_analysis_category.SelectedItem = $item }
+}
+function Set-AnalysisModeChoices([string]$CategoryId, [string]$ModeId) {
+    $Script:UpdatingAnalysisControls = $true
+    $cmb_analysis_mode.Items.Clear()
+    $category = $Script:AnalysisCategories | Where-Object { $_.Id -eq $CategoryId } | Select-Object -First 1
+    if (-not $category) { throw "Unknown analysis category: $CategoryId" }
+    foreach ($mode in $category.Modes) {
+        $item = New-Object System.Windows.Controls.ComboBoxItem
+        $item.Content = $mode.Label; $item.Tag = $mode.Id
+        [void]$cmb_analysis_mode.Items.Add($item)
+        if ($mode.Id -eq $ModeId) { $cmb_analysis_mode.SelectedItem = $item }
+    }
+    if (-not $cmb_analysis_mode.SelectedItem -and $cmb_analysis_mode.Items.Count -gt 0) { $cmb_analysis_mode.SelectedIndex = 0 }
+    $Script:AnalysisMode = [string]$cmb_analysis_mode.SelectedItem.Tag
+    $Script:UpdatingAnalysisControls = $false
+}
+Set-AnalysisModeChoices 'structural' $Script:AnalysisMode
+$Script:UpdatingAnalysisControls = $false
 # Explicitly share resources with the settings popup's separate presentation source.
 $settings_content.Resources.MergedDictionaries.Add($window.Resources)
 $localData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
@@ -2333,7 +2733,7 @@ $cmb_mode.Add_SelectionChanged({
     Update-CommandPreview
 })
 $preview_grid.Add_MouseLeftButtonDown({ param($sender, $eventArgs)
-    if ($Script:NullComparison -or -not $img_original.Source -or -not $img_processed.Source) { return }
+    if (-not $img_original.Source -or -not $img_processed.Source) { return }
     [void]$sender.CaptureMouse(); Set-SplitFromMouse ($eventArgs.GetPosition($sender)); $eventArgs.Handled = $true
 })
 $preview_grid.Add_MouseMove({ param($sender, $eventArgs)
@@ -2341,6 +2741,33 @@ $preview_grid.Add_MouseMove({ param($sender, $eventArgs)
 })
 $preview_grid.Add_MouseLeftButtonUp({ param($sender, $eventArgs) if ($sender.IsMouseCaptured) { $sender.ReleaseMouseCapture(); $eventArgs.Handled = $true } })
 $preview_grid.Add_SizeChanged({ Update-Comparison })
+$cmb_analysis_category.Add_SelectionChanged({
+    if ($Script:UpdatingAnalysisControls -or -not $cmb_analysis_category.SelectedItem) { return }
+    Set-AnalysisModeChoices ([string]$cmb_analysis_category.SelectedItem.Tag) ''
+    $Script:NullComparison = $true; $btn_preview_mode.Content = 'Null'
+    Update-PreviewComparison
+})
+$cmb_analysis_mode.Add_SelectionChanged({
+    if ($Script:UpdatingAnalysisControls -or -not $cmb_analysis_mode.SelectedItem) { return }
+    $Script:AnalysisMode = [string]$cmb_analysis_mode.SelectedItem.Tag
+    $Script:NullComparison = $true; $btn_preview_mode.Content = 'Null'
+    Update-PreviewComparison
+})
+$cmb_analysis_block.Add_SelectionChanged({
+    if (-not $Script:UpdatingAnalysisControls -and $Script:NullComparison) { Update-PreviewComparison }
+})
+$sl_analysis_amplification.Add_ValueChanged({
+    $lbl_analysis_amplification.Text = 'Amplification {0:N0}x' -f $sl_analysis_amplification.Value
+    if (-not $Script:UpdatingAnalysisControls -and $Script:NullComparison) { Update-PreviewComparison }
+})
+$sl_analysis_threshold.Add_ValueChanged({
+    $lbl_analysis_threshold.Text = 'Threshold {0:N0}%' -f ($sl_analysis_threshold.Value * 100)
+    if (-not $Script:UpdatingAnalysisControls -and $Script:NullComparison) { Update-PreviewComparison }
+})
+$sl_analysis_opacity.Add_ValueChanged({
+    $lbl_analysis_opacity.Text = 'Overlay {0:N0}%' -f ($sl_analysis_opacity.Value * 100)
+    if (-not $Script:UpdatingAnalysisControls -and $Script:NullComparison) { Update-PreviewComparison }
+})
 $window.Add_PreviewKeyDown({ param($sender, $eventArgs)
     if ($eventArgs.Key -eq [Windows.Input.Key]::Escape) { $popup_settings.IsOpen = $false; if ($preview_grid.IsMouseCaptured) { $preview_grid.ReleaseMouseCapture() } }
 })
